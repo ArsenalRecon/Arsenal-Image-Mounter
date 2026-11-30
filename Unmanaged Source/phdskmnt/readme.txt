@@ -14,10 +14,8 @@ How to build everything for distribution
 5. Download results file and extract Win8.1 subfolder over existing Win10 folder in ..\dist\fre, and api and cli folders
    over existing folders respectivley.
 
-6. In ..\dist\chk or ..\dist\fre, run upd7z to freshen files in archives
+6. In ..\dist\chk or ..\dist\fre, run upd7z.sh to freshen files in archives and copy resulting zip and 7z files to correct locations.
 
-7. Run syncaimsource to freshen GitHub directory
+7. Build .NET solution to freshen integrated setup packages
 
-8. Build .NET solution to freshen integrated setup packages
-
-9. Check in to GitHub!
+8. Check in to GitHub!
