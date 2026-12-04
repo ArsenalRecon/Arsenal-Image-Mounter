@@ -29,3 +29,4 @@ Contributors to Arsenal Image Mounter must sign the Arsenal Contributor Agreemen
 - [Architecture](ARCHITECTURE.md)
 - [Contributing](CONTRIBUTING.md)
 - [AI coding agent instructions](AGENTS.md)
+- [Design rationale and historical investigations](docs/DESIGN-RATIONALE.md)

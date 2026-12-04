@@ -28,3 +28,28 @@ DiscUtils and other format libraries supply image access; keep format-specific i
 Forensic source integrity is a central requirement: read-only access and write filtering must not silently mutate original images. Backing storage and virtual disk geometry are distinct; report actual supported capabilities and completion status. Test driver behavior separately from portable image operations.
 
 See [Directory_structure.md](Directory_structure.md) for additional historical/distribution context and [BUILD.md](BUILD.md) for current build entry points.
+
+## Ownership boundaries
+
+A virtual disk is not an emulated file system. For ordinary disk mounts, Windows owns partition discovery, volume recognition, native file-system access checks, drive-letter and mount-point assignment, BitLocker and native VSS behavior. AIM must provide the appropriate disk semantics and may manage or interact with these facilities, but does not replace their implementation. Commercial alternative file-system and shadow-copy access features can follow a different path; do not generalize those features to ordinary disk mounts or the public API.
+
+The public repository contains the open-source components, including the managed CLI implementation in [ArsenalImageMounterService](Managed%20Source/ArsenalImageMounterService) and the native CLI. The complete commercial GUI and certain Professional Mode components (including aim_pro) are not all available as source here. Example GUI applications in the source tree are not the complete commercial application. Distribution artifacts may include components maintained separately. In particular, VhdAccess has its own implementation history; consult the applicable release and, for the rewrite, [LTRData/VhdAccess-Rewrite](https://github.com/LTRData/VhdAccess-Rewrite) where available rather than assuming legacy source or behavior describes the installed driver.
+
+## I/O routes and mounting semantics
+
+The control path (API and CLI) is distinct from the data path. These are illustrative logical routes, not exhaustive stack diagrams:
+
+| Route or mode | Important distinction |
+| --- | --- |
+| Direct native file/device I/O | Miniport requests reach native backing objects; not all requests pass through a managed image provider. |
+| Proxy I/O | Devio transports requests to the selected backing service/provider. Transport concurrency and provider concurrency are separate contracts. |
+| RAM-backed disk | AWEAlloc may provide backing storage; a VHD-based RAM disk can additionally traverse VhdAccess. A RAM copy is not the original file. |
+| Write-original | Updates the underlying image/device subject to the selected provider and OS behavior. |
+| Read-only | The actual write path must reject writes; UI or policy labels alone are not proof. |
+| Write-temporary / overlay | Virtual-disk writes can succeed without modifying the original image, by updating separate backing storage. Verify the actual overlay route. |
+
+AWEAlloc manages memory-backed storage and allocation lifetime; it does not interpret NTFS or VHD metadata. VhdAccess interprets VHD backing storage in the native route; the miniport presents SCSI disks rather than parsing every image format. Managed image libraries interpret the formats they support. Requests may traverse more than one of these components, and caching, geometry, completion and durability must be assessed end to end.
+
+When diagnosing corruption, identify the affected layer and reproduce with the same mounting configuration and workload. When practical, substitute or bypass one component at a time. When diagnosing an apparently missing Windows feature, first distinguish native OS behavior, presentation/metadata in the client, and commercial functionality outside the public source tree.
+
+See [design rationale and historical investigations](docs/DESIGN-RATIONALE.md) for caching, synchronization, mount semantics and responsibility examples.
