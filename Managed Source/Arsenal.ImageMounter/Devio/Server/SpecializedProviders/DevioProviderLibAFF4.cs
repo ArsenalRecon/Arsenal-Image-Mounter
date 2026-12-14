@@ -80,18 +80,14 @@ public unsafe partial class DevioProviderLibAFF4(string filename)
 
     public override bool SupportsParallel => true;
 
+    internal uint? SectorSizeOverride { get; init; }
+
     public override uint SectorSize
     {
         get
         {
-            var SectorSizeRet = getsectorsize(SafeHandle);
-
-            if (SectorSizeRet == 0)
-            {
-                SectorSizeRet = 512U;
-            }
-
-            return SectorSizeRet;
+            var sectorSize = SectorSizeOverride ?? getsectorsize(SafeHandle);
+            return sectorSize == 0 ? 512U : sectorSize;
         }
     }
 }

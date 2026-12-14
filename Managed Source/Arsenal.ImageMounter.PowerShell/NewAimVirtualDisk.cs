@@ -56,8 +56,8 @@ public class NewAimVirtualDisk : Cmdlet
     [Parameter(HelpMessage = "Disk image format provider. If not specified, automatically selected by file name extension.")]
     public DevioServiceFactory.ProviderType? Provider { get; set; }
 
-    /// <summary>Logical sector size in bytes for images without sector size metadata.</summary>
-    [Parameter(HelpMessage = "Known logical sector size in bytes for a raw, multipart raw or QCOW image.")]
+    /// <summary>Overrides the logical sector size for this image mount.</summary>
+    [Parameter(HelpMessage = "Logical sector size in bytes to use instead of image metadata or file name defaults.")]
     public uint? SectorSize { get; set; }
 
     protected override void ProcessRecord()

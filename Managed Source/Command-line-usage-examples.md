@@ -49,20 +49,39 @@ QCOW and QCOW2 default to 512 bytes. For a hybrid image, select the sector
 size for the layout you want to access. For example, an MBR can use 512-byte
 sectors while the ISO file system uses 2048-byte blocks.
 
-Use `--sectorsize` when you know the logical sector size of a raw, multipart
-raw or QCOW image. The value is in bytes and must be a power of two from 512
-through 65536. Physical devices and providers such as EWF and VHDX supply
-their own sector sizes.
+Use `--sectorsize` with `--filename` to override the logical sector size of
+any supported image for this invocation. The value must be a power of two
+from 512 through 65536 bytes. The override takes precedence over image
+metadata and file name defaults. It does not rewrite the source metadata,
+move partitions or change the sector size of a physical device.
 
-To convert a QCOW2 image that was used with 4096-byte logical sectors, choose
-an output format that supports that size.
+For example, if a VHDX header says 512 bytes but the disk layout uses
+4096-byte sectors, you can mount it with the correct size or convert it
+to a new VHDX that records the correct value.
+
+`aim_cli --mount --filename=D:\wrong.vhdx --sectorsize=4096`
+
+`aim_cli --filename=D:\wrong.vhdx --sectorsize=4096 --convert=D:\corrected.vhdx --variant=dynamic`
+
+For QCOW2, supply the known size when converting to a format that supports it.
 
 `aim_cli --filename=D:\image.qcow2 --sectorsize=4096 --convert=D:\image.vhdx --variant=dynamic`
 
-Creating a raw NTFS disk with `--create` defaults to 512 bytes even for
-`.bin`. An explicit size can be 512, 1024, 2048 or 4096 bytes and must divide
-the disk size evenly. Raw files do not record this setting. Supply it again
-when reopening the image if it differs from the extension default.
+With `--create`, AIM uses the selected size for the partition table, NTFS
+and any sector size metadata in the new image. The default is 512 bytes.
+The disk size must be a whole number of sectors.
+
+| Image type | Logical sector sizes for `--create` (bytes) |
+| --- | --- |
+| Raw | 512, 1024, 2048, 4096 |
+| VHDX, fixed or dynamic | 512, 4096 |
+| VHD, VDI, VMDK | 512 |
+
+`aim_cli --create --filename=D:\disk.vhdx --disksize=64M --sectorsize=4096`
+
+Raw files do not record this setting. Supply it again when reopening the
+image if it differs from the extension default, as with a 512-byte-sector
+disk stored in a `.bin` file.
 
 `aim_cli --create --filename=D:\disk.bin --disksize=64M --sectorsize=512`
 

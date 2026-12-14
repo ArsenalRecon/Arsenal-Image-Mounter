@@ -625,7 +625,7 @@ Syntax to mount a RAM disk from a VHD template image file:
 {asmname} --ramdisk --filename=imagefilename
 
 Syntax to create a new disk image file:
-{asmname} --create --filename=imagefilename --disksize=size [--variant=fixed|dynamic] [--mount]
+{asmname} --create --filename=imagefilename --disksize=size [--sectorsize=bytes] [--variant=fixed|dynamic] [--mount]
 Size in bytes, can be suffixed with for example M or G for MB or GB.
 
 Syntax to start service mode, for mounting from other applications:
@@ -673,7 +673,7 @@ Before using AIM CLI, please see readme_cli.txt and ""Arsenal Recon - End User L
 Please note: If you would like to use AIM CLI to interact with EnCase (E01, Ex01, S01 and AFF) or QEMU Qcow images, you must install corresponding libraries. For example, on Ubuntu you can install the libewf-dev and libqcow-dev packages to get the necessary libraries.
 
 Syntax to create a new disk image file:
-{asmname} --create --filename=imagefilename --disksize=size [--variant=fixed|dynamic]
+{asmname} --create --filename=imagefilename --disksize=size [--sectorsize=bytes] [--variant=fixed|dynamic]
 Size in bytes, can be suffixed with for example M or G for MB or GB.
 
 Syntax to start TCP/IP service mode, for mounting from other computers:
@@ -689,9 +689,9 @@ Syntax to save a physical disk as an image file:
 ";
             }
 
-            msg += @"Use --sectorsize=bytes to specify a known logical sector size for raw, multipart raw or QCOW images.
-Opening .bin, .iso and .nrg defaults to 2048 bytes. Other raw files and QCOW default to 512 bytes.
-Raw --create defaults to 512 bytes for all extensions. Specify the same size when reopening the file.
+            msg += @"Use --sectorsize=bytes to override the logical sector size for this image file without changing the source metadata.
+By default AIM uses image metadata, 2048 bytes for raw .bin, .iso and .nrg, and 512 for other raw files and QCOW.
+With --create, the default is 512 bytes. VHDX supports 512 or 4096, raw supports 512, 1024, 2048 or 4096, and the VHD, VDI and VMDK writers support 512.
 
 ";
 
@@ -704,7 +704,7 @@ Raw --create defaults to 512 bytes for all extensions. Specify the same size whe
 
         if (sectorSize.HasValue && (ramDisk || !commands.ContainsKey("filename")))
         {
-            throw new ArgumentException("--sectorsize requires a raw, multipart raw or QCOW image file.");
+            throw new ArgumentException("--sectorsize requires an image file specified with --filename.");
         }
 
         if (dismount is not null && !string.IsNullOrWhiteSpace(dismount))
@@ -932,12 +932,7 @@ Expected hexadecimal SCSI address in the form PPTTLL, for example: 000100");
                 throw new NotSupportedException($"Provider '{providerName}' not supported. Valid values are: {string.Join(", ", DevioServiceFactory.InstalledProvidersByNameAndFileAccess.Keys)}.");
             }
 
-            if (sectorSize.HasValue && createImage && providerType != DevioServiceFactory.ProviderType.None)
-            {
-                throw new ArgumentException("--create with --sectorsize requires a raw image file.");
-            }
-
-            if (providerType == DevioServiceFactory.ProviderType.LibEwf && !sectorSize.HasValue)
+            if (providerType == DevioServiceFactory.ProviderType.LibEwf)
             {
                 DevioProviderLibEwf.SetNotificationFile(libewf_debug_output);
 
@@ -961,13 +956,31 @@ Expected hexadecimal SCSI address in the form PPTTLL, for example: 000100");
                     throw new IOException($"File '{fileName}' already exists");
                 }
 
-                Console.WriteLine($"Creating image file '{fileName}', type {outputImageVariant}, size {SizeFormatting.FormatBytes(diskSize.Value)}...");
-
 #if NETSTANDARD2_1_OR_GREATER || NETCOREAPP
                 var image_type = Path.GetExtension(fileName.AsSpan()).TrimStart('.').ToString().ToUpperInvariant();
 #else
                 var image_type = Path.GetExtension(fileName).TrimStart('.').ToUpperInvariant();
 #endif
+
+                if (sectorSize is { } size)
+                {
+                    if (image_type == "VHDX" && size is not (512 or 4096))
+                    {
+                        throw new ArgumentException("VHDX creation requires 512 or 4096 bytes per logical sector.");
+                    }
+
+                    if (image_type is "VHD" or "VDI" or "VMDK" && size != 512)
+                    {
+                        throw new ArgumentException($"The {image_type} writer supports only 512-byte logical sectors.");
+                    }
+
+                    if (size > 4096 || diskSize.Value % size != 0)
+                    {
+                        throw new ArgumentException("NTFS creation requires whole sectors of 512, 1024, 2048 or 4096 bytes.");
+                    }
+                }
+
+                Console.WriteLine($"Creating image file '{fileName}', type {outputImageVariant}, size {SizeFormatting.FormatBytes(diskSize.Value)}...");
 
                 var geometry = Geometry.FromCapacity(diskSize.Value, (int)(sectorSize ?? 512));
 
@@ -983,11 +996,6 @@ Expected hexadecimal SCSI address in the form PPTTLL, for example: 000100");
                     case "BIN":
                     case "000":
                     case "001":
-                        if (sectorSize.HasValue && (sectorSize.Value > 4096 || diskSize.Value % sectorSize.Value != 0))
-                        {
-                            throw new ArgumentException("Raw NTFS creation requires whole sectors of 512, 1024, 2048 or 4096 bytes.");
-                        }
-
                         // Keep the new disk's geometry if this invocation also mounts or converts it.
                         if (providerType == DevioServiceFactory.ProviderType.None)
                         {
@@ -1032,11 +1040,6 @@ Expected hexadecimal SCSI address in the form PPTTLL, for example: 000100");
                         break;
 
                     default:
-                        if (sectorSize.HasValue)
-                        {
-                            throw new ArgumentException("--create with --sectorsize requires a raw image file.");
-                        }
-
                         if (!DiscUtilsInteraction.DiscUtilsInitialized)
                         {
                             throw new NotSupportedException();
@@ -1050,6 +1053,8 @@ Expected hexadecimal SCSI address in the form PPTTLL, for example: 000100");
                                                       parameters: null,
                                                       useAsync: true);
 
+                        // Reopen the new container using its persisted geometry.
+                        sectorSize = null;
                         break;
                 }
 

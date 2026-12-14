@@ -96,12 +96,66 @@ public static class SectorGeometry
             DevioServiceFactory.GetProvider("missing.dd", FileAccess.Read, ProviderType.None, (uint)size));
 
     [Theory]
-    [InlineData(ProviderType.DiscUtils)]
-    [InlineData(ProviderType.LibEwf)]
-    [InlineData(ProviderType.LibAFF4)]
-    public static void OverrideCannotReplaceProviderMetadata(ProviderType provider)
-        => Assert.Throws<ArgumentException>(() =>
-            DevioServiceFactory.GetProvider("missing", FileAccess.Read, provider, SectorSize));
+    [InlineData("dynamic", 512, 4096)]
+    [InlineData("dynamic", 4096, 512)]
+    [InlineData("fixed", 4096, 512)]
+    public static void VhdxCreationPersistsGeometryAndOpenOverrideIsTemporary(string variant, int stored, int selected)
+    {
+        var path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName() + ".vhdx");
+        try
+        {
+            Assert.Equal(0, ConsoleApp.Main("--create", $"--filename={path}", $"--disksize={Capacity}",
+                $"--variant={variant}", $"--sectorsize={stored}"));
+
+            using (var provider = DevioServiceFactory.GetProvider(path, FileAccess.Read, ProviderType.DiscUtils, (uint)selected))
+            {
+                Assert.Equal((uint)selected, provider.SectorSize);
+                Assert.Equal(Capacity, provider.Length);
+                Assert.False(provider.CanWrite);
+
+                // The override changes the request size without rescaling offsets or rewriting the MBR or NTFS.
+                var sector = new byte[selected];
+                Assert.Equal(selected, provider.Read(sector, 0, selected, 0));
+                var volumeOffset = (long)BitConverter.ToUInt32(sector, 0x1BE + 8) * stored;
+                Assert.Equal(selected, provider.Read(sector, 0, selected, volumeOffset));
+                Assert.Equal(stored, BitConverter.ToUInt16(sector, 11));
+            }
+
+            using var disk = DevioServiceFactory.GetDiscUtilsVirtualDisk(path, FileAccess.Read);
+            Assert.Equal(stored, disk.SectorSize);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Theory]
+    [InlineData(".vhdx", 2048, Capacity)]
+    [InlineData(".vhdx", 4096, Capacity - 1)]
+    [InlineData(".vhd", 4096, Capacity)]
+    [InlineData(".vdi", 4096, Capacity)]
+    [InlineData(".vmdk", 4096, Capacity)]
+    [InlineData(".raw", 8192, Capacity)]
+    public static void UnsupportedCreationGeometryDoesNotLeaveAFile(string extension, int size, int capacity)
+    {
+        var path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName() + extension);
+        try
+        {
+            Assert.NotEqual(0, ConsoleApp.Main("--create", $"--filename={path}", $"--disksize={capacity}",
+                $"--sectorsize={size}"));
+            Assert.False(File.Exists(path));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public static void SectorOverridePreservesAff4ReadOnlyRestriction()
+        => Assert.Throws<IOException>(() =>
+            DevioServiceFactory.GetProvider("missing.aff4", FileAccess.ReadWrite, ProviderType.LibAFF4, SectorSize));
 
     [Fact]
     public static void DeviceOverridesAreRejectedBeforeOpening()

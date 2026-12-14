@@ -231,6 +231,12 @@ public static class DevioServiceFactory
         switch (ProviderType)
         {
             case ProviderType.DiscUtils:
+                // Direct opens can bypass the provider dictionaries that trigger format registration.
+                if (!DiscUtilsInitialized)
+                {
+                    throw new NotSupportedException("DiscUtils is not available.");
+                }
+
                 if (Imagefile.EndsWith(".ova", StringComparison.OrdinalIgnoreCase))
                 {
                     virtualdisk = OpenOVA(Imagefile, DiskAccess);
@@ -258,7 +264,7 @@ public static class DevioServiceFactory
     }
 
     /// <summary>
-    /// Opens a raw, multipart raw or QCOW image using a known geometry, including its logical sector size.
+    /// Exposes the decoded image as a raw disk with the supplied geometry. The container is unchanged.
     /// </summary>
     public static VirtualDisk GetDiscUtilsVirtualDisk(string imageFile, FileAccess diskAccess, ProviderType providerType, Geometry geometry)
     {
@@ -335,8 +341,8 @@ public static class DevioServiceFactory
             : throw new InvalidOperationException($"Provider '{ProviderType}' not supported.");
 
     /// <summary>
-    /// Opens an image with an optional logical sector size in bytes. Leave it unspecified to use
-    /// the provider's normal defaults. Only raw files, multipart raw files and QCOW support overrides.
+    /// Opens an image with an optional logical sector size in bytes. An explicit size takes precedence
+    /// over file metadata and defaults for this provider instance. Physical devices retain their native size.
     /// </summary>
     public static IDevioProvider GetProvider(string imageFile, FileAccess diskAccess, ProviderType providerType, uint? sectorSize)
     {
@@ -351,8 +357,11 @@ public static class DevioServiceFactory
         {
             ProviderType.None => GetProviderRaw(imageFile, diskAccess, size),
             ProviderType.MultiPartRaw => OpenMultiPartRaw(imageFile, diskAccess, FileShare.Read | FileShare.Delete, size),
+            ProviderType.DiscUtils => OpenDiscUtils(imageFile, GetDiscUtilsAccess(diskAccess), size),
+            ProviderType.LibEwf => GetProviderLibEwf(imageFile, diskAccess, size),
+            ProviderType.LibAFF4 => OpenLibAFF4(imageFile, diskAccess, size),
             ProviderType.LibQcow => GetProviderLibQcow(imageFile, diskAccess, size),
-            _ => throw new ArgumentException($"Provider {providerType} supplies its own sector size.", nameof(providerType))
+            _ => throw new ArgumentOutOfRangeException(nameof(providerType))
         };
     }
 
@@ -643,16 +652,15 @@ public static class DevioServiceFactory
     /// <param name="Imagefile">Image file.</param>
     /// <param name="DiskAccess">Read or read/write access to image file and virtual disk device.</param>
     public static IDevioProvider GetProviderDiscUtils(string Imagefile, FileAccess DiskAccess)
-    {
-        var VirtualDiskAccess = DiskAccess switch
-        {
-            FileAccess.Read => DevioServiceFactory.VirtualDiskAccess.ReadOnly,
-            FileAccess.ReadWrite => DevioServiceFactory.VirtualDiskAccess.ReadWriteOriginal,
-            _ => throw new ArgumentException($"Unsupported DiskAccess for DiscUtils: {DiskAccess}", nameof(DiskAccess)),
-        };
+        => GetProviderDiscUtils(Imagefile, GetDiscUtilsAccess(DiskAccess));
 
-        return GetProviderDiscUtils(Imagefile, VirtualDiskAccess);
-    }
+    private static VirtualDiskAccess GetDiscUtilsAccess(FileAccess diskAccess)
+        => diskAccess switch
+        {
+            FileAccess.Read => VirtualDiskAccess.ReadOnly,
+            FileAccess.ReadWrite => VirtualDiskAccess.ReadWriteOriginal,
+            _ => throw new ArgumentException($"Unsupported DiskAccess for DiscUtils: {diskAccess}", nameof(diskAccess)),
+        };
 
     /// <summary>
     /// Creates an object, of an IDevioProvider implementing class, to support devio proxy server end
@@ -661,6 +669,9 @@ public static class DevioServiceFactory
     /// <param name="Imagefile">Image file.</param>
     /// <param name="DiskAccess">Read or read/write access to image file and virtual disk device.</param>
     public static IDevioProvider GetProviderDiscUtils(string Imagefile, VirtualDiskAccess DiskAccess)
+        => OpenDiscUtils(Imagefile, DiskAccess, null);
+
+    private static IDevioProvider OpenDiscUtils(string Imagefile, VirtualDiskAccess DiskAccess, uint? sectorSize)
     {
         var FileAccess = DiskAccess switch
         {
@@ -699,7 +710,8 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
 
         try
         {
-            if (Disk.IsPartitioned)
+            // The container's partition probe would use the very geometry the caller is overriding.
+            if (!sectorSize.HasValue && Disk.IsPartitioned)
             {
                 Trace.WriteLine($"Partition table class: {Disk.Partitions.GetType()}");
             }
@@ -713,18 +725,8 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
         {
             Trace.WriteLine($"Image virtual size is {Disk.Capacity} bytes");
 
-            uint SectorSize;
-
-            if (Disk.Geometry is { } diskGeometry)
-            {
-                SectorSize = (uint)diskGeometry.BytesPerSector;
-                Trace.WriteLine($"Image sector size is {SectorSize} bytes");
-            }
-            else
-            {
-                SectorSize = 512;
-                Trace.WriteLine("Image sector size is unknown, assuming 512 bytes");
-            }
+            var logicalSectorSize = sectorSize ?? (uint)(Disk.Geometry?.BytesPerSector ?? 512);
+            Trace.WriteLine($"Image sector size is {logicalSectorSize} bytes");
 
             if (DiskAccess == VirtualDiskAccess.ReadWriteOverlay)
             {
@@ -783,7 +785,7 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
 
             var provider = new DevioProviderFromStream(DiskStream, ownsStream: true)
             {
-                CustomSectorSize = SectorSize
+                CustomSectorSize = logicalSectorSize
             };
 
             provider.Disposed += (sender, e)
@@ -951,6 +953,9 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
     /// <param name="Imagefile">Image file.</param>
     /// <param name="DiskAccess">Read or read/write access to image file and virtual disk device.</param>
     public static IDevioProvider GetProviderLibEwf(string Imagefile, FileAccess DiskAccess)
+        => GetProviderLibEwf(Imagefile, DiskAccess, null);
+
+    private static IDevioProvider GetProviderLibEwf(string Imagefile, FileAccess DiskAccess, uint? sectorSize)
     {
         byte Flags = 0;
 
@@ -964,7 +969,7 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
             Flags |= DevioProviderLibEwf.AccessFlagsWrite;
         }
 
-        return new DevioProviderLibEwf(Imagefile, Flags);
+        return new DevioProviderLibEwf(Imagefile, Flags, sectorSize);
     }
 
     /// <summary>
@@ -994,9 +999,12 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
     /// <param name="Imagefile">Image file.</param>
     /// <param name="DiskAccess">Only read access supported.</param>
     public static IDevioProvider GetProviderLibAFF4(string Imagefile, FileAccess DiskAccess)
-        => DiskAccess.HasFlag(FileAccess.Write)
-        ? throw new IOException("Only read-only mode supported with libaff4")
-        : GetProviderLibAFF4(Imagefile, 0);
+        => OpenLibAFF4(Imagefile, DiskAccess, null);
+
+    private static IDevioProvider OpenLibAFF4(string imageFile, FileAccess access, uint? sectorSize)
+        => access.HasFlag(FileAccess.Write)
+            ? throw new IOException("Only read-only mode supported with libaff4")
+            : OpenLibAFF4(imageFile, index: 0, sectorSize);
 
     /// <summary>
     /// Creates an object, of an IDevioProvider implementing class, to support devio proxy server end
@@ -1033,7 +1041,13 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
     /// <param name="containerfile">Container file containing image to mount.</param>
     /// <param name="index">Index of image to mount within container file.</param>
     public static IDevioProvider GetProviderLibAFF4(string containerfile, int index)
-        => new DevioProviderLibAFF4(string.Concat(Path.GetFullPath(containerfile), ContainerIndexSeparator, index.ToString()));
+        => OpenLibAFF4(containerfile, index, null);
+
+    private static IDevioProvider OpenLibAFF4(string containerfile, int index, uint? sectorSize)
+        => new DevioProviderLibAFF4(string.Concat(Path.GetFullPath(containerfile), ContainerIndexSeparator, index.ToString()))
+        {
+            SectorSizeOverride = sectorSize
+        };
 
     private const string ContainerIndexSeparator = ":::";
 
