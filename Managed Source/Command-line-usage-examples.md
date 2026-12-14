@@ -40,6 +40,44 @@ It also works on other platforms than Windows.
 Notice that reading from or writing to physical disks require administrative
 priviliges so you need to start Command Prompt as administrator.
 
+Selecting the logical sector size
+---------------------------------
+
+When opening raw files, AIM defaults to 2048 bytes for `.bin`, `.iso` and
+`.nrg`, and 512 bytes for other extensions, including `.dd` and `.raw`.
+QCOW and QCOW2 default to 512 bytes. For a hybrid image, select the sector
+size for the layout you want to access. For example, an MBR can use 512-byte
+sectors while the ISO file system uses 2048-byte blocks.
+
+Use `--sectorsize` when you know the logical sector size of a raw, multipart
+raw or QCOW image. The value is in bytes and must be a power of two from 512
+through 65536. Physical devices and providers such as EWF and VHDX supply
+their own sector sizes.
+
+To convert a QCOW2 image that was used with 4096-byte logical sectors, choose
+an output format that supports that size.
+
+`aim_cli --filename=D:\image.qcow2 --sectorsize=4096 --convert=D:\image.vhdx --variant=dynamic`
+
+Creating a raw NTFS disk with `--create` defaults to 512 bytes even for
+`.bin`. An explicit size can be 512, 1024, 2048 or 4096 bytes and must divide
+the disk size evenly. Raw files do not record this setting. Supply it again
+when reopening the image if it differs from the extension default.
+
+`aim_cli --create --filename=D:\disk.bin --disksize=64M --sectorsize=512`
+
+`aim_cli --mount --filename=D:\disk.bin --sectorsize=512`
+
+With the AIM PowerShell module loaded, the equivalent mount command is
+`New-AimVirtualDisk -FileName D:\disk.bin -SectorSize 512`.
+
+Managed callers can pass the sector size to
+`DevioServiceFactory.GetProvider(imageFile, diskAccess, providerType, sectorSize)`
+or a known DiscUtils `Geometry` to
+`DevioServiceFactory.GetDiscUtilsVirtualDisk(imageFile, diskAccess, providerType, geometry)`.
+Use these overloads when the disk layout matters. A plain stream only
+provides access to the bytes.
+
 To use the API in PowerShell 7.2.x and later
 --------------------------------------------
 
