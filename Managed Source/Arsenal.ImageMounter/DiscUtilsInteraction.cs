@@ -45,12 +45,28 @@ public static class DiscUtilsInteraction
 
     public static bool DiscUtilsInitialized { get; } = DevioServiceFactory.DiscUtilsInitialized;
 
+    // Older DiscUtils versions report 512 through Raw.Disk.SectorSize even with explicit geometry.
+    private static int GetFormatSectorSize(VirtualDisk disk, Geometry geometry)
+    {
+        var sectorSize = disk is DiscUtils.Raw.Disk && disk.Geometry is { } rawGeometry
+            ? rawGeometry.BytesPerSector
+            : disk.SectorSize;
+        if (sectorSize < 512 || sectorSize != geometry.BytesPerSector)
+        {
+            throw new ArgumentException("Formatting requires matching logical sectors of at least 512 bytes.", nameof(geometry));
+        }
+
+        return sectorSize;
+    }
+
+    /// <summary>Initializes a disk using a geometry with the same logical sector size as the disk.</summary>
     public static void InitializeVirtualDisk(VirtualDisk disk,
                                              Geometry discutils_geometry,
                                              PARTITION_STYLE partition_style,
                                              InitializeFileSystem file_system,
                                              string? label)
     {
+        var sectorSize = GetFormatSectorSize(disk, discutils_geometry);
         Span<byte> mbr = stackalloc byte[512];
         disk.GetMasterBootRecord(mbr);
         NativeConstants.DefaultBootCode.Span.CopyTo(mbr);
@@ -90,7 +106,7 @@ public static class DiscUtilsInteraction
                 {
                     volume = disk.Content;
                     first_sector = 0;
-                    sector_count = disk.Capacity / disk.SectorSize;
+                    sector_count = disk.Capacity / sectorSize;
                     break;
                 }
 
@@ -128,13 +144,11 @@ public static class DiscUtilsInteraction
         }
 
         // Adjust hidden sectors count
-        var sector_size = disk.SectorSize;
-
         byte[]? allocated = null;
 
-        var vbr = sector_size < 1024
-            ? stackalloc byte[sector_size]
-            : (allocated = ArrayPool<byte>.Shared.Rent(sector_size)).AsSpan(0, sector_size);
+        var vbr = sectorSize < 1024
+            ? stackalloc byte[sectorSize]
+            : (allocated = ArrayPool<byte>.Shared.Rent(sectorSize)).AsSpan(0, sectorSize);
 
         try
         {
@@ -163,6 +177,7 @@ public static class DiscUtilsInteraction
         }
     }
 
+    /// <summary>Asynchronously initializes a disk using a geometry with the same logical sector size as the disk.</summary>
     public static async Task InitializeVirtualDiskAsync(VirtualDisk disk,
                                                         Geometry discutils_geometry,
                                                         PARTITION_STYLE partition_style,
@@ -170,6 +185,7 @@ public static class DiscUtilsInteraction
                                                         string? label,
                                                         CancellationToken cancellationToken)
     {
+        var sectorSize = GetFormatSectorSize(disk, discutils_geometry);
         using var mbrMem = MemoryPool<byte>.Shared.Rent(512);
         var mbr = mbrMem.Memory[..512];
         await disk.GetMasterBootRecordAsync(mbr, cancellationToken).ConfigureAwait(false);
@@ -209,7 +225,7 @@ public static class DiscUtilsInteraction
             case PARTITION_STYLE.RAW:
                 volume = disk.Content;
                 first_sector = 0;
-                sector_count = disk.Capacity / disk.SectorSize;
+                sector_count = disk.Capacity / sectorSize;
                 break;
 
             default:
@@ -240,15 +256,13 @@ public static class DiscUtilsInteraction
         }
 
         // Adjust hidden sectors count
-        var sector_size = disk.SectorSize;
+        using var allocated = MemoryPool<byte>.Shared.Rent(sectorSize);
 
-        using var allocated = MemoryPool<byte>.Shared.Rent(sector_size);
-
-        var vbr = allocated.Memory[..sector_size];
+        var vbr = allocated.Memory[..sectorSize];
 
         volume.Position = 0;
 
-        await volume.ReadAsync(vbr, cancellationToken).ConfigureAwait(false);
+        await volume.ReadExactlyAsync(vbr, cancellationToken).ConfigureAwait(false);
 
         NativeConstants.DefaultBootCode.CopyTo(vbr);
 
@@ -264,20 +278,26 @@ public static class DiscUtilsInteraction
     }
 
     public static DiscUtils.Raw.Disk OpenPhysicalDiskAsDiscUtilsDisk(this DiskDevice diskDevice, Ownership ownsStream)
+        => OpenPhysicalDiskAsDiscUtilsDisk(diskDevice, ownsStream, allowDetection: false);
+
+    internal static DiscUtils.Raw.Disk OpenPhysicalDiskAsDiscUtilsDisk(this DiskDevice diskDevice, Ownership ownsStream, bool allowDetection)
     {
         try
         {
-            var native_geometry = diskDevice.Geometry
-                ?? throw new InvalidOperationException("Unknown geometry");
+            Geometry? geometry = null;
+            if (diskDevice.Geometry is { BytesPerSector: > 0 } native)
+            {
+                var size = diskDevice.DiskSize ?? throw new InvalidOperationException("Unknown size");
+                geometry = native.TracksPerCylinder > 0 && native.SectorsPerTrack > 0
+                    ? new Geometry(size, native.TracksPerCylinder, native.SectorsPerTrack, native.BytesPerSector)
+                    : Geometry.FromCapacity(size, native.BytesPerSector);
+            }
+            else if (!allowDetection)
+            {
+                throw new InvalidOperationException("Unknown geometry");
+            }
 
-            var native_disk_size = diskDevice.DiskSize
-                ?? throw new InvalidOperationException("Unknown size");
-
-            var geometry = new Geometry(native_disk_size, native_geometry.TracksPerCylinder, native_geometry.SectorsPerTrack, native_geometry.BytesPerSector);
-
-            var align_stream = diskDevice.GetRawDiskStream();
-
-            var disk = new DiscUtils.Raw.Disk(align_stream, ownsStream, geometry);
+            var disk = new DiscUtils.Raw.Disk(diskDevice.GetRawDiskStream(), ownsStream, geometry);
 
             if (ownsStream == Ownership.Dispose)
             {

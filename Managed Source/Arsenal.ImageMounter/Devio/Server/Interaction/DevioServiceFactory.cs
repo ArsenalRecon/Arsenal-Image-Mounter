@@ -257,10 +257,36 @@ public static class DevioServiceFactory
         return virtualdisk;
     }
 
+    /// <summary>
+    /// Opens a raw, multipart raw or QCOW image using a known geometry, including its logical sector size.
+    /// </summary>
+    public static VirtualDisk GetDiscUtilsVirtualDisk(string imageFile, FileAccess diskAccess, ProviderType providerType, Geometry geometry)
+    {
+        var provider = GetProvider(imageFile, diskAccess, providerType, (uint)geometry.BytesPerSector);
+        return WrapProvider(provider, ownsProvider: true, geometry);
+    }
+
+    /// <summary>Exposes the provider as a disk using the provider's logical sector size.</summary>
     public static VirtualDisk GetDiscUtilsVirtualDisk(IDevioProvider provider, bool ownsProvider)
-        => new DiscUtils.Raw.Disk(new DevioDirectStream(provider, ownsProvider),
-                                  Ownership.Dispose,
-                                  Geometry.FromCapacity(provider.Length, (int)provider.SectorSize));
+        => WrapProvider(provider, ownsProvider, geometry: null);
+
+    private static VirtualDisk WrapProvider(IDevioProvider provider, bool ownsProvider, Geometry? geometry)
+    {
+        try
+        {
+            geometry ??= Geometry.FromCapacity(provider.Length, (int)provider.SectorSize);
+            return new DiscUtils.Raw.Disk(new DevioDirectStream(provider, ownsProvider), Ownership.Dispose, geometry);
+        }
+        catch
+        {
+            if (ownsProvider)
+            {
+                provider.Dispose();
+            }
+
+            throw;
+        }
+    }
 
     /// <summary>
     /// Opens a VMDK image file embedded in an OVA archive.
@@ -309,6 +335,37 @@ public static class DevioServiceFactory
             : throw new InvalidOperationException($"Provider '{ProviderType}' not supported.");
 
     /// <summary>
+    /// Opens an image with an optional logical sector size in bytes. Leave it unspecified to use
+    /// the provider's normal defaults. Only raw files, multipart raw files and QCOW support overrides.
+    /// </summary>
+    public static IDevioProvider GetProvider(string imageFile, FileAccess diskAccess, ProviderType providerType, uint? sectorSize)
+    {
+        if (sectorSize is not { } size)
+        {
+            return GetProvider(imageFile, diskAccess, providerType);
+        }
+
+        ValidateSectorSize(size);
+
+        return providerType switch
+        {
+            ProviderType.None => GetProviderRaw(imageFile, diskAccess, size),
+            ProviderType.MultiPartRaw => OpenMultiPartRaw(imageFile, diskAccess, FileShare.Read | FileShare.Delete, size),
+            ProviderType.LibQcow => GetProviderLibQcow(imageFile, diskAccess, size),
+            _ => throw new ArgumentException($"Provider {providerType} supplies its own sector size.", nameof(providerType))
+        };
+    }
+
+    /// <summary>Validates an explicit logical sector size against the sizes offered by MountTool.</summary>
+    public static void ValidateSectorSize(uint sectorSize)
+    {
+        if (sectorSize is < 512 or > 65536 || !MathUtilities.IsPowerOfTwo((int)sectorSize))
+        {
+            throw new ArgumentOutOfRangeException(nameof(sectorSize), sectorSize, "Expected a power of two from 512 to 65536 bytes.");
+        }
+    }
+
+    /// <summary>
     /// Creates an object, of an IDevioProvider implementing class, to support devio proxy server end
     /// for servicing I/O requests to a specified image file. This does not create a DevioServiceBase
     /// object that can actually serve incoming requests, it just creates the provider object that can
@@ -334,53 +391,78 @@ public static class DevioServiceFactory
             ? GetProviderFunc(imageFile, DiskAccess)
             : throw new NotSupportedException($"Provider '{ProviderName}' not supported. Valid values are: {string.Join(", ", InstalledProvidersByNameAndFileAccess.Keys)}.");
 
-    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
-    private static DevioProviderFromStream GetProviderPhysical(uint DeviceNumber, FileAccess DiskAccess)
+    private static DevioProviderFromStream GetProviderPhysical(DiskDevice disk)
     {
-        var disk = API.OpenDevice(DeviceNumber, DiskAccess);
-
-        return new DevioProviderFromStream(disk.GetRawDiskStream(), ownsStream: true)
+        try
         {
-            CustomSectorSize = (uint)((disk.Geometry?.BytesPerSector) ?? 512)
-        };
-    }
-
-    private static DevioProviderFromStream GetProviderPhysical(string DevicePath, FileAccess DiskAccess)
-    {
-        var disk = new DiskDevice(DevicePath, DiskAccess);
-
-        return new DevioProviderFromStream(disk.GetRawDiskStream(), ownsStream: true)
+            var provider = new DevioProviderFromStream(disk.GetRawDiskStream(), ownsStream: true);
+            provider.Disposed += (sender, e) => disk.Dispose();
+            return provider;
+        }
+        catch
         {
-            CustomSectorSize = (uint)((disk.Geometry?.BytesPerSector) ?? 512)
-        };
+            disk.Dispose();
+            throw;
+        }
     }
 
     private static DevioProviderFromStream GetProviderRaw(string Imagefile, VirtualDiskAccess DiskAccess)
         => GetProviderRaw(Imagefile, GetDirectFileAccessFlags(DiskAccess));
 
     private static DevioProviderFromStream GetProviderRaw(string Imagefile, FileAccess DiskAccess)
+        => GetProviderRaw(Imagefile, DiskAccess, null);
+
+    private static DevioProviderFromStream GetProviderRaw(string Imagefile, FileAccess DiskAccess, uint? sectorSize)
     {
         if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
             && uint.TryParse(Imagefile, NumberStyles.HexNumber, NumberFormatInfo.InvariantInfo, out var device_number))
         {
-            return GetProviderPhysical(device_number, DiskAccess);
+            ThrowIfDeviceOverride(sectorSize);
+            return GetProviderPhysical(API.OpenDevice(device_number, DiskAccess));
         }
-        else if (Imagefile.StartsWith("/dev/", StringComparison.Ordinal)
-            || (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
-            && (Imagefile.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase)
-            || Imagefile.StartsWith(@"\\.\", StringComparison.OrdinalIgnoreCase))
-            && !NativeStruct.HasExtension(Imagefile)
-            && (!NativeFileIO.TryGetFileAttributes(Imagefile, out var attributes)
-            || attributes.HasFlag(FileAttributes.Directory))))
+        else if (NativeStruct.IsDevicePath(Imagefile))
         {
-            return GetProviderPhysical(Imagefile, DiskAccess);
+            ThrowIfDeviceOverride(sectorSize);
+            return GetProviderPhysical(new DiskDevice(Imagefile, DiskAccess));
         }
 
         var stream = new FileStream(Imagefile, FileMode.Open, DiskAccess, FileShare.Read | FileShare.Delete, bufferSize: 1, useAsync: true);
 
         return new DevioProviderFromStream(stream, ownsStream: true)
         {
-            CustomSectorSize = NativeStruct.GetSectorSizeFromFileName(Imagefile)
+            CustomSectorSize = sectorSize ?? NativeStruct.GetSectorSizeFromFileName(Imagefile)
+        };
+    }
+
+    private static void ThrowIfDeviceOverride(uint? sectorSize)
+    {
+        if (sectorSize.HasValue)
+        {
+            throw new ArgumentException("Physical devices supply their own sector size.", nameof(sectorSize));
+        }
+    }
+
+    /// <summary>
+    /// Gets the size and logical sector size for a direct driver mount without keeping an image handle open.
+    /// </summary>
+    public static DummyProvider GetDirectFileProvider(string imageFile, long? diskSize = null, uint? sectorSize = null)
+    {
+        if (NativeStruct.IsDevicePath(imageFile))
+        {
+            ThrowIfDeviceOverride(sectorSize);
+            using var disk = new DiskDevice(imageFile, FileAccess.Read);
+            var length = diskSize ?? disk.DiskSize ?? throw new NotSupportedException($"Failed to identify size of device '{imageFile}'");
+            return new DummyProvider(length) { SectorSize = (uint)(disk.Geometry?.BytesPerSector ?? 512) };
+        }
+
+        if (sectorSize.HasValue)
+        {
+            ValidateSectorSize(sectorSize.Value);
+        }
+
+        return new DummyProvider(diskSize ?? NativeStruct.GetFileSize(imageFile))
+        {
+            SectorSize = sectorSize ?? NativeStruct.GetSectorSizeFromFileName(imageFile)
         };
     }
 
@@ -782,14 +864,7 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
     /// <param name="Imagefile">First part image file.</param>
     /// <param name="DiskAccess">Read or read/write access to image file and virtual disk device.</param>
     public static IDevioProvider GetProviderMultiPartRaw(string Imagefile, FileAccess DiskAccess)
-    {
-        var DiskStream = new MultiPartFileStream(Imagefile, DiskAccess);
-
-        return new DevioProviderFromStream(DiskStream, ownsStream: true)
-        {
-            CustomSectorSize = NativeStruct.GetSectorSizeFromFileName(Imagefile)
-        };
-    }
+        => GetProviderMultiPartRaw(Imagefile, DiskAccess, FileShare.Read | FileShare.Delete);
 
     /// <summary>
     /// Creates an object, of an IDevioProvider implementing class, to support devio proxy server end
@@ -799,18 +874,17 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
     /// <param name="DiskAccess">Read or read/write access to image file and virtual disk device.</param>
     /// <param name="ShareMode"></param>
     public static IDevioProvider GetProviderMultiPartRaw(string Imagefile, FileAccess DiskAccess, FileShare ShareMode)
-    {
-        var DiskStream = new MultiPartFileStream(Imagefile, DiskAccess, ShareMode);
+        => OpenMultiPartRaw(Imagefile, DiskAccess, ShareMode, NativeStruct.GetSectorSizeFromFileName(Imagefile));
 
-        return new DevioProviderFromStream(DiskStream, ownsStream: true)
+    private static IDevioProvider OpenMultiPartRaw(string imageFile, FileAccess access, FileShare share, uint sectorSize)
+        => new DevioProviderFromStream(new MultiPartFileStream(imageFile, access, share), ownsStream: true)
         {
-            CustomSectorSize = NativeStruct.GetSectorSizeFromFileName(Imagefile)
+            CustomSectorSize = sectorSize
         };
-    }
 
     /// <summary>
     /// Creates an object, of an IDevioProvider implementing class, to support devio proxy server end
-    /// for servicing I/O requests to a specified image file using libewf library.
+    /// for servicing I/O requests to a specified image file using libqcow library.
     /// </summary>
     /// <param name="Imagefile">Image file.</param>
     /// <param name="DiskAccess">Read or read/write access to image file and virtual disk device.</param>
@@ -820,7 +894,7 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
         {
             VirtualDiskAccess.ReadOnly => System.IO.FileAccess.Read,
             VirtualDiskAccess.ReadWriteOverlay => System.IO.FileAccess.ReadWrite,
-            _ => throw new ArgumentException($"Unsupported VirtualDiskAccess for libewf: {DiskAccess}", nameof(DiskAccess)),
+            _ => throw new ArgumentException($"Unsupported VirtualDiskAccess for libqcow: {DiskAccess}", nameof(DiskAccess)),
         };
 
         return GetProviderLibQcow(Imagefile, FileAccess);
@@ -833,6 +907,9 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
     /// <param name="Imagefile">Image file.</param>
     /// <param name="DiskAccess">Read or read/write access to image file and virtual disk device.</param>
     public static IDevioProvider GetProviderLibQcow(string Imagefile, FileAccess DiskAccess)
+        => GetProviderLibQcow(Imagefile, DiskAccess, DevioProviderLibQcow.DefaultSectorSize);
+
+    private static IDevioProvider GetProviderLibQcow(string Imagefile, FileAccess DiskAccess, uint sectorSize)
     {
         byte flags = 0;
 
@@ -846,12 +923,12 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
             flags |= DevioProviderLibQcow.AccessFlagsWrite;
         }
 
-        return new DevioProviderLibQcow(Imagefile, flags);
+        return new DevioProviderLibQcow(Imagefile, flags, sectorSize);
     }
 
     /// <summary>
     /// Creates an object, of an IDevioProvider implementing class, to support devio proxy server end
-    /// for servicing I/O requests to a specified image file using libqcow library.
+    /// for servicing I/O requests to a specified image file using libewf library.
     /// </summary>
     /// <param name="Imagefile">Image file.</param>
     /// <param name="DiskAccess">Read or read/write access to image file and virtual disk device.</param>
@@ -967,9 +1044,8 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
             || imagepath.StartsWith(@"\\.\", StringComparison.Ordinal))
             && !NativeStruct.HasExtension(imagepath))
         {
-            var vdisk = new DiskDevice(imagepath, access);
-            var diskstream = vdisk.GetRawDiskStream();
-            return new DiscUtils.Raw.Disk(diskstream, Ownership.Dispose);
+            // Retain the stream-based fallback when the native geometry query is unavailable.
+            return new DiskDevice(imagepath, access).OpenPhysicalDiskAsDiscUtilsDisk(Ownership.Dispose, allowDetection: true);
         }
 
         var provider = GetProviderTypeFromFileName(imagepath);
@@ -1062,7 +1138,7 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
                         DevioProviderLibQcow.SetNotificationFile(ConsoleSupport.GetConsoleOutputDeviceName());
                     }
 
-                    var provider = GetProviderLibEwf(imageFile, access);
+                    var provider = GetProviderLibQcow(imageFile, access);
                     Console.WriteLine($"Image '{imageFile}' sector size: {provider.SectorSize}");
                     return new DevioDirectStream(provider, ownsProvider: true);
                 }
