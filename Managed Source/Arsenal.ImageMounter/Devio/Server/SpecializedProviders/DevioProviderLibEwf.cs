@@ -576,6 +576,11 @@ public partial class DevioProviderLibEwf : DevioProviderUnmanagedBase
     }
 
     public DevioProviderLibEwf(string[] filenames, byte Flags)
+        : this(filenames, Flags, null)
+    {
+    }
+
+    private DevioProviderLibEwf(string[] filenames, byte Flags, uint? sectorSizeOverride)
     {
         if (File.Exists(filenames[0]))
         {
@@ -616,7 +621,10 @@ public partial class DevioProviderLibEwf : DevioProviderUnmanagedBase
             ThrowError(errobj, "Error opening image file(s)");
         }
 
-        if (libewf_handle_get_bytes_per_sector(SafeHandle, out var sectorSize, out errobj) < 0 || errobj != 0)
+        // Only change the logical disk presented to AIM. libewf still uses its own chunk layout.
+        var sectorSize = sectorSizeOverride.GetValueOrDefault();
+        if (!sectorSizeOverride.HasValue &&
+            (libewf_handle_get_bytes_per_sector(SafeHandle, out sectorSize, out errobj) < 0 || errobj != 0))
         {
             ThrowError(errobj, "Unable to get number of bytes per sector");
         }
@@ -655,7 +663,12 @@ public partial class DevioProviderLibEwf : DevioProviderUnmanagedBase
     }
 
     public DevioProviderLibEwf(string firstfilename, byte Flags)
-        : this([.. ProviderSupport.EnumerateMultiSegmentFiles(firstfilename)], Flags)
+        : this(firstfilename, Flags, null)
+    {
+    }
+
+    internal DevioProviderLibEwf(string firstfilename, byte Flags, uint? sectorSize)
+        : this([.. ProviderSupport.EnumerateMultiSegmentFiles(firstfilename)], Flags, sectorSize)
     {
     }
 

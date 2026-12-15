@@ -239,6 +239,7 @@ Please see EULA.txt for license information.";
         var forceSingleThread = false;
         int? bufferSize = null;
         long? diskSize = null;
+        uint? sectorSize = null;
         long? imageOffset = null;
         var persistent = false;
         var diskAccess = FileAccess.Read;
@@ -312,6 +313,11 @@ Please see EULA.txt for license information.";
             {
                 diskSize = SizeFormatting.ParseSuffixedSize(cmd.Value[0])
                     ?? throw new InvalidOperationException($"Invalid disk size '{cmd.Value[0]}'");
+            }
+            else if (arg.Equals("sectorsize", StringComparison.OrdinalIgnoreCase) && cmd.Value.Length == 1)
+            {
+                sectorSize = uint.Parse(cmd.Value[0], NumberStyles.None, CultureInfo.InvariantCulture);
+                DevioServiceFactory.ValidateSectorSize(sectorSize.Value);
             }
             else if (arg.Equals("buffersize", StringComparison.OrdinalIgnoreCase) && cmd.Value.Length == 1)
             {
@@ -619,7 +625,7 @@ Syntax to mount a RAM disk from a VHD template image file:
 {asmname} --ramdisk --filename=imagefilename
 
 Syntax to create a new disk image file:
-{asmname} --create --filename=imagefilename --disksize=size [--variant=fixed|dynamic] [--mount]
+{asmname} --create --filename=imagefilename --disksize=size [--sectorsize=bytes] [--variant=fixed|dynamic] [--mount]
 Size in bytes, can be suffixed with for example M or G for MB or GB.
 
 Syntax to start service mode, for mounting from other applications:
@@ -667,7 +673,7 @@ Before using AIM CLI, please see readme_cli.txt and ""Arsenal Recon - End User L
 Please note: If you would like to use AIM CLI to interact with EnCase (E01, Ex01, S01 and AFF) or QEMU Qcow images, you must install corresponding libraries. For example, on Ubuntu you can install the libewf-dev and libqcow-dev packages to get the necessary libraries.
 
 Syntax to create a new disk image file:
-{asmname} --create --filename=imagefilename --disksize=size [--variant=fixed|dynamic]
+{asmname} --create --filename=imagefilename --disksize=size [--sectorsize=bytes] [--variant=fixed|dynamic]
 Size in bytes, can be suffixed with for example M or G for MB or GB.
 
 Syntax to start TCP/IP service mode, for mounting from other computers:
@@ -683,11 +689,22 @@ Syntax to save a physical disk as an image file:
 ";
             }
 
+            msg += @"Use --sectorsize=bytes to override the logical sector size for this image file without changing the source metadata.
+By default AIM uses image metadata, 2048 bytes for raw .bin, .iso and .nrg, and 512 for other raw files and QCOW.
+With --create, the default is 512 bytes. VHDX supports 512 or 4096, raw supports 512, 1024, 2048 or 4096, and the VHD, VDI and VMDK writers support 512.
+
+";
+
             msg = StringFormatting.LineFormat(msg.AsSpan(), indentWidth: 4);
 
             Console.WriteLine(msg);
 
             return 1;
+        }
+
+        if (sectorSize.HasValue && (ramDisk || !commands.ContainsKey("filename")))
+        {
+            throw new ArgumentException("--sectorsize requires an image file specified with --filename.");
         }
 
         if (dismount is not null && !string.IsNullOrWhiteSpace(dismount))
@@ -904,12 +921,18 @@ Expected hexadecimal SCSI address in the form PPTTLL, for example: 000100");
                 }
             }
 
+            DevioServiceFactory.ProviderType providerType;
             if (providerName is null || string.IsNullOrWhiteSpace(providerName))
             {
-                providerName = DevioServiceFactory.GetProviderTypeFromFileName(fileName).ToString();
+                providerType = DevioServiceFactory.GetProviderTypeFromFileName(fileName);
+            }
+            else if (!DevioServiceFactory.InstalledProvidersByNameAndFileAccess.ContainsKey(providerName)
+                || !Enum.TryParse(providerName, ignoreCase: true, out providerType))
+            {
+                throw new NotSupportedException($"Provider '{providerName}' not supported. Valid values are: {string.Join(", ", DevioServiceFactory.InstalledProvidersByNameAndFileAccess.Keys)}.");
             }
 
-            if (StringComparer.OrdinalIgnoreCase.Equals(providerName, "libewf"))
+            if (providerType == DevioServiceFactory.ProviderType.LibEwf)
             {
                 DevioProviderLibEwf.SetNotificationFile(libewf_debug_output);
 
@@ -933,15 +956,33 @@ Expected hexadecimal SCSI address in the form PPTTLL, for example: 000100");
                     throw new IOException($"File '{fileName}' already exists");
                 }
 
-                Console.WriteLine($"Creating image file '{fileName}', type {outputImageVariant}, size {SizeFormatting.FormatBytes(diskSize.Value)}...");
-
 #if NETSTANDARD2_1_OR_GREATER || NETCOREAPP
                 var image_type = Path.GetExtension(fileName.AsSpan()).TrimStart('.').ToString().ToUpperInvariant();
 #else
                 var image_type = Path.GetExtension(fileName).TrimStart('.').ToUpperInvariant();
 #endif
 
-                var geometry = Geometry.FromCapacity(diskSize.Value);
+                if (sectorSize is { } size)
+                {
+                    if (image_type == "VHDX" && size is not (512 or 4096))
+                    {
+                        throw new ArgumentException("VHDX creation requires 512 or 4096 bytes per logical sector.");
+                    }
+
+                    if (image_type is "VHD" or "VDI" or "VMDK" && size != 512)
+                    {
+                        throw new ArgumentException($"The {image_type} writer supports only 512-byte logical sectors.");
+                    }
+
+                    if (size > 4096 || diskSize.Value % size != 0)
+                    {
+                        throw new ArgumentException("NTFS creation requires whole sectors of 512, 1024, 2048 or 4096 bytes.");
+                    }
+                }
+
+                Console.WriteLine($"Creating image file '{fileName}', type {outputImageVariant}, size {SizeFormatting.FormatBytes(diskSize.Value)}...");
+
+                var geometry = Geometry.FromCapacity(diskSize.Value, (int)(sectorSize ?? 512));
 
                 VirtualDisk? disk;
 
@@ -955,6 +996,16 @@ Expected hexadecimal SCSI address in the form PPTTLL, for example: 000100");
                     case "BIN":
                     case "000":
                     case "001":
+                        // Keep the new disk's geometry if this invocation also mounts or converts it.
+                        if (providerType == DevioServiceFactory.ProviderType.None)
+                        {
+                            sectorSize = (uint)geometry.BytesPerSector;
+                            if (sectorSize != NativeStruct.GetSectorSizeFromFileName(fileName))
+                            {
+                                Console.WriteLine($"Use --sectorsize={sectorSize} when reopening '{fileName}'.");
+                            }
+                        }
+
                         var target = new FileStream(fileName,
                                                     FileMode.CreateNew,
                                                     FileAccess.ReadWrite,
@@ -984,7 +1035,7 @@ Expected hexadecimal SCSI address in the form PPTTLL, for example: 000100");
 
                         target.SetLength(diskSize.Value);
 
-                        disk = new Disk(target, ownsStream: Ownership.Dispose);
+                        disk = new Disk(target, Ownership.Dispose, geometry);
 
                         break;
 
@@ -1002,6 +1053,8 @@ Expected hexadecimal SCSI address in the form PPTTLL, for example: 000100");
                                                       parameters: null,
                                                       useAsync: true);
 
+                        // Reopen the new container using its persisted geometry.
+                        sectorSize = null;
                         break;
                 }
 
@@ -1019,28 +1072,16 @@ Expected hexadecimal SCSI address in the form PPTTLL, for example: 000100");
                 diskAccess = FileAccess.ReadWrite;
             }
 
-            if (StringComparer.OrdinalIgnoreCase.Equals(providerName, "None"))
+            if (mount && !fakeMbr && providerType == DevioServiceFactory.ProviderType.None)
             {
+                // Only a direct file mount can use a placeholder. A fake MBR needs the actual data.
                 Console.WriteLine($"Opening '{fileName}'...");
-
-                if (diskSize.HasValue)
-                {
-                    provider = new DummyProvider(diskSize.Value);
-                }
-                else if (mount)
-                {
-                    provider = new DummyProvider(new FileInfo(fileName).Length);
-                }
-                else
-                {
-                    provider = DevioServiceFactory.GetProvider(fileName, diskAccess, providerName);
-                }
+                provider = DevioServiceFactory.GetDirectFileProvider(fileName, diskSize, sectorSize);
             }
             else
             {
-                Console.WriteLine($"Opening image file '{fileName}' with format provider '{providerName}'...");
-
-                provider = DevioServiceFactory.GetProvider(fileName, diskAccess, providerName);
+                Console.WriteLine($"Opening image file '{fileName}' with format provider '{providerType}'...");
+                provider = DevioServiceFactory.GetProvider(fileName, diskAccess, providerType, sectorSize);
             }
 
             if (provider is null)

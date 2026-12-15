@@ -100,13 +100,14 @@ public static class NativeStruct
 #endif
 
     public static long GetFileOrDiskSize(string imagefile)
+        => IsDevicePath(imagefile) ? GetDiskSize(imagefile) : GetFileSize(imagefile);
+
+    internal static bool IsDevicePath(string imagefile)
         => imagefile.StartsWith("/dev/", StringComparison.Ordinal)
             || RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
             && (imagefile.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase) || imagefile.StartsWith(@"\\.\", StringComparison.OrdinalIgnoreCase))
             && !HasExtension(imagefile)
-            && (!NativeFileIO.TryGetFileAttributes(imagefile, out var attributes) || attributes.HasFlag(FileAttributes.Directory))
-            ? GetDiskSize(imagefile)
-            : GetFileSize(imagefile);
+            && (!NativeFileIO.TryGetFileAttributes(imagefile, out var attributes) || attributes.HasFlag(FileAttributes.Directory));
 
     public static bool HasExtension(string filepath) =>
 #if NETSTANDARD2_1_OR_GREATER || NETCOREAPP

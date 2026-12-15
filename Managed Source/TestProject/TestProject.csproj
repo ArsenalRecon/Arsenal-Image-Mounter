@@ -25,6 +25,7 @@
   <ItemGroup>
     <ProjectReference Include="..\Arsenal.ImageMounter.Forms\Arsenal.ImageMounter.Forms.csproj" />
     <ProjectReference Include="..\Arsenal.ImageMounter\Arsenal.ImageMounter.csproj" />
+    <ProjectReference Include="..\ArsenalImageMounterService\ArsenalImageMounterService.csproj" />
   </ItemGroup>
 
 </Project>

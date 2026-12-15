@@ -43,7 +43,7 @@ public class DevioNoneService : DevioServiceBase
     /// <param name="imagefile">Name and path of image file mounted by Arsenal Image Mounter.</param>
     /// <param name="diskAccess"></param>
     public DevioNoneService(string imagefile, FileAccess diskAccess)
-        : this(imagefile, NativeStruct.GetFileOrDiskSize(imagefile), diskAccess)
+        : this(imagefile, DevioServiceFactory.GetDirectFileProvider(imagefile), diskAccess)
     {
     }
 
@@ -56,7 +56,7 @@ public class DevioNoneService : DevioServiceBase
     /// <param name="diskSize">Disk size to initialize dummy provider instance</param>
     /// <param name="diskAccess"></param>
     protected DevioNoneService(string imageFile, long diskSize, FileAccess diskAccess)
-        : this(imageFile, new DummyProvider(diskSize), diskAccess)
+        : this(imageFile, DevioServiceFactory.GetDirectFileProvider(imageFile, diskSize), diskAccess)
     {
     }
 

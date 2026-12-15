@@ -28,6 +28,7 @@ public static partial class NativeUnixIO
     [SuppressMessage("Globalization", "CA2101:Specify marshaling for P/Invoke string arguments", Justification = "Specified for parameters")]
     private static partial class UnixAPI
     {
+        public const uint BLKSSZGET = 0x1268;
         public const uint BLKGETSIZE64 = 0x80081272;
         public const uint DIOCGSECTORSIZE = 0x40046480;
         public const uint DIOCGMEDIASIZE = 0x40086481;
@@ -129,15 +130,29 @@ public static partial class NativeUnixIO
 
     public static unsafe DISK_GEOMETRY? GetDiskGeometry(SafeFileHandle safeFileHandle)
     {
+        var linux = RuntimeInformation.IsOSPlatform(OSPlatform.Linux);
+        var request = linux ? UnixAPI.BLKSSZGET : UnixAPI.DIOCGSECTORSIZE;
         int sectorSize;
-        int numberOfSectors;
-        int numberOfHeads;
+        if (UnixAPI.ioctl(safeFileHandle, request, &sectorSize) != 0 || sectorSize <= 0)
+        {
+            return null;
+        }
 
-        return UnixAPI.ioctl(safeFileHandle, UnixAPI.DIOCGSECTORSIZE, &sectorSize) == 0 &&
-            UnixAPI.ioctl(safeFileHandle, UnixAPI.DIOCGFWSECTORS, &numberOfSectors) == 0 &&
-            UnixAPI.ioctl(safeFileHandle, UnixAPI.DIOCGFWHEADS, &numberOfHeads) == 0
-            ? new DISK_GEOMETRY(numberOfHeads, DISK_GEOMETRY.MEDIA_TYPE.FixedMedia, 255, 63, sectorSize)
-            : null;
+        // Firmware CHS is optional. Its absence does not invalidate the logical sector size.
+        int sectors;
+        int heads;
+        if (linux || UnixAPI.ioctl(safeFileHandle, UnixAPI.DIOCGFWSECTORS, &sectors) != 0 || sectors <= 0)
+        {
+            sectors = 63;
+        }
+
+        if (linux || UnixAPI.ioctl(safeFileHandle, UnixAPI.DIOCGFWHEADS, &heads) != 0 || heads <= 0)
+        {
+            heads = 255;
+        }
+
+        var cylinders = (GetDiskSize(safeFileHandle) ?? 0) / sectorSize / sectors / heads;
+        return new DISK_GEOMETRY(cylinders, DISK_GEOMETRY.MEDIA_TYPE.FixedMedia, heads, sectors, sectorSize);
     }
 
     public static bool GetSysCtlByName(string name, Span<byte> buffer, out nint length)

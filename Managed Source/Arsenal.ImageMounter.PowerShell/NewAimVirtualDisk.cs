@@ -56,6 +56,10 @@ public class NewAimVirtualDisk : Cmdlet
     [Parameter(HelpMessage = "Disk image format provider. If not specified, automatically selected by file name extension.")]
     public DevioServiceFactory.ProviderType? Provider { get; set; }
 
+    /// <summary>Overrides the logical sector size for this image mount.</summary>
+    [Parameter(HelpMessage = "Logical sector size in bytes to use instead of image metadata or file name defaults.")]
+    public uint? SectorSize { get; set; }
+
     protected override void ProcessRecord()
     {
         ScsiAdapter ??= new();
@@ -82,14 +86,8 @@ public class NewAimVirtualDisk : Cmdlet
                 access |= FileAccess.Write;
             }
 
-            if (Provider.HasValue)
-            {
-                provider = DevioServiceFactory.GetProvider(FileName, access, Provider.Value);
-            }
-            else
-            {
-                provider = DevioServiceFactory.GetProvider(FileName, access);
-            }
+            var providerType = Provider ?? DevioServiceFactory.GetProviderTypeFromFileName(FileName);
+            provider = DevioServiceFactory.GetProvider(FileName, access, providerType, SectorSize);
 
             if (FakeMBR)
             {

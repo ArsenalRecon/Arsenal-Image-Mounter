@@ -31,6 +31,8 @@ namespace Arsenal.ImageMounter.Devio.Server.SpecializedProviders;
 
 public partial class DevioProviderLibQcow : DevioProviderUnmanagedBase
 {
+    internal const uint DefaultSectorSize = 512;
+
     public event EventHandler? Finishing;
 
     public static readonly byte AccessFlagsRead = libqcow_get_access_flags_read();
@@ -347,7 +349,13 @@ public partial class DevioProviderLibQcow : DevioProviderUnmanagedBase
     }
 
     public DevioProviderLibQcow(string filename, byte Flags)
+        : this(filename, Flags, DefaultSectorSize)
     {
+    }
+
+    internal DevioProviderLibQcow(string filename, byte Flags, uint sectorSize)
+    {
+        SectorSize = sectorSize;
         this.Flags = Flags;
 
         if (libqcow_file_initialize(out var safeHandle, out var errobj) != 1 || safeHandle.IsInvalid || errobj != 0)
@@ -417,7 +425,7 @@ public partial class DevioProviderLibQcow : DevioProviderUnmanagedBase
 
     public int MaxIoSize { get; private set; } = int.MaxValue;
 
-    public override uint SectorSize { get; } = 512U;
+    public override uint SectorSize { get; }
 
     public override int Read(nint buffer, int bufferoffset, int count, long fileoffset)
     {
