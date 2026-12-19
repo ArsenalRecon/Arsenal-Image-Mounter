@@ -631,6 +631,7 @@ Size in bytes, can be suffixed with for example M or G for MB or GB.
 Syntax to start service mode, for mounting from other applications:
 {asmname} --name=objectname [--buffersize=size] [--readonly|--writable] [--fakembr] --filename=imagefilename [--provider={providers}] [--background]
 Size in bytes, can be suffixed with for example K or M for KB or MB.
+Shared memory (--io=shm) is deprecated and retained for compatibility. Use --io=drv (deviodrv), the default for local service mode.
 
 Syntax to start TCP/IP service mode, for mounting from other computers:
 {asmname} [--ipaddress=listenaddress] --port=tcpport [--readonly|--writable] [--fakembr] --filename=imagefilename [--provider={providers}] [--background]
@@ -1157,6 +1158,7 @@ Expected hexadecimal SCSI address in the form PPTTLL, for example: 000100");
             {
                 service = new DevioTcpService(listenAddress, listenPort, provider, ownsProvider: true);
             }
+#pragma warning disable CS0618 // Explicit legacy --io=shm selection
             else if (ioCommunication == IOCommunication.Shm
                 && objectName is not null
                 && !string.IsNullOrWhiteSpace(objectName)) // Listen on shared memory object
@@ -1168,6 +1170,7 @@ Expected hexadecimal SCSI address in the form PPTTLL, for example: 000100");
             {
                 service = new DevioShmService(provider, ownsProvider: true, BufferSize: bufferSize ?? DevioShmService.DefaultBufferSize);
             }
+#pragma warning restore CS0618
             else if (ioCommunication == IOCommunication.Drv
                 && objectName is not null
                 && !string.IsNullOrWhiteSpace(objectName)) // Listen on deviodrv object

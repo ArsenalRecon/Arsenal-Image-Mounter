@@ -2893,7 +2893,8 @@ Currently, the following application has files open on this volume:
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public static async ValueTask<int> WaitForNtfsRepair(SafeFileHandle SafeFileHandle, NtfsWaitRepairType waitType, CancellationToken cancellationToken)
     {
-        var waitTypeValue = (ushort)waitType;
+        using var input = new HGlobalBuffer(sizeof(ushort));
+        input.Write(0, (ushort)waitType);
 
         using var ioEvent = new ManualResetEvent(initialState: false);
 
@@ -2906,31 +2907,61 @@ Currently, the following application has files open on this volume:
         var lpOverlapped = overlapped.DangerousGetHandle();
 
         var rc = UnsafeNativeMethods.DeviceIoControl(SafeFileHandle,
-                                                        NativeConstants.FSCTL_WAIT_FOR_REPAIR,
-                                                        in waitTypeValue,
-                                                        2U,
-                                                        0,
-                                                        0U,
-                                                        out _,
-                                                        lpOverlapped);
+                                                      NativeConstants.FSCTL_WAIT_FOR_REPAIR,
+                                                      input,
+                                                      sizeof(ushort),
+                                                      (nint)0,
+                                                      0U,
+                                                      out _,
+                                                      lpOverlapped);
+        var status = rc ? 0 : Marshal.GetLastWin32Error();
 
-        if (!rc && Marshal.GetLastWin32Error() == NativeConstants.ERROR_IO_PENDING)
+        return await CompleteRepairAsync(status, ioEvent,
+                                         () => UnsafeNativeMethods.CancelIoEx(SafeFileHandle, lpOverlapped),
+                                         () => UnsafeNativeMethods.GetOverlappedResult(SafeFileHandle, lpOverlapped, out _, bWait: true)
+                                             ? 0 : Marshal.GetLastWin32Error(),
+                                         cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async ValueTask<int> CompleteRepairAsync(int status, WaitHandle completion,
+                                                              Action cancel, Func<int> result,
+                                                              CancellationToken token)
+    {
+        if (status != NativeConstants.ERROR_IO_PENDING)
         {
-            cancellationToken.Register(() => UnsafeNativeMethods.CancelIoEx(SafeFileHandle, lpOverlapped));
-
-#pragma warning disable CA2016 // Forward the 'CancellationToken' parameter to methods
-            await ioEvent.WaitAsync().ConfigureAwait(false);
-#pragma warning restore CA2016 // Forward the 'CancellationToken' parameter to methods
-
-            rc = UnsafeNativeMethods.GetOverlappedResult(SafeFileHandle, lpOverlapped, out _, bWait: true);
+            return status;
         }
 
-        if (!rc)
+        // Cancellation requests completion. Only the native result ends ownership
+        // of the event, input buffer and OVERLAPPED storage.
+        try
         {
-            return Marshal.GetLastWin32Error();
+            using var registration = token.Register(cancel);
+            await completion.WaitAsync().ConfigureAwait(false);
+        }
+        catch
+        {
+            cancel();
+            result();
+            throw;
         }
 
-        return 0;
+        return result();
+    }
+
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    internal static string VolumeObjectName(SafeFileHandle handle)
+    {
+        using var buffer = new HGlobalBuffer(65536);
+        var status = UnsafeNativeMethods.NtQueryObject(handle, ObjectInformationClass.ObjectNameInformation,
+                                                        buffer, (int)buffer.ByteLength, out _);
+        if (status < 0)
+        {
+            throw GetExceptionForNtStatus(status);
+        }
+
+        var name = buffer.Read<UNICODE_STRING>(0);
+        return name.Length > 0 ? name.ToString() : throw new IOException("Could not identify the opened volume.");
     }
 
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
@@ -3862,63 +3893,69 @@ Currently, the following application has files open on this volume:
 
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public static DriveLayoutInformationType? GetDriveLayoutEx(SafeFileHandle disk)
-    {
-        var max_partitions = 4;
+        => TryGetDriveLayoutEx(disk, out var layout, out _) ? layout : null;
 
-        for (; ; )
+    /// <summary>Queries the partition layout, preserving the Win32 error on failure.</summary>
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    public static bool TryGetDriveLayoutEx(SafeFileHandle disk, [NotNullWhen(true)] out DriveLayoutInformationType? layout,
+                                           out int error)
+        => TryQueryLayout(buffer =>
         {
-            var buffer_size = Unsafe.SizeOf<DRIVE_LAYOUT_INFORMATION_EX>()
-                + Unsafe.SizeOf<DRIVE_LAYOUT_INFORMATION_GPT>()
-                + max_partitions * Unsafe.SizeOf<PARTITION_INFORMATION_EX>();
+            var success = UnsafeNativeMethods.DeviceIoControl(disk, NativeConstants.IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
+                                                             0, 0U, ref buffer[0], (uint)buffer.Length, out var bytes, 0);
+            return (success ? 0 : Marshal.GetLastWin32Error(), (int)bytes);
+        }, out layout, out error);
 
-            var buffer = ArrayPool<byte>.Shared.Rent(buffer_size);
-
+    internal static bool TryQueryLayout(Func<byte[], (int Error, int Bytes)> query,
+                                        [NotNullWhen(true)] out DriveLayoutInformationType? result, out int error)
+    {
+        const int invalidData = 13;
+        const int moreData = 234;
+        result = null;
+        var header = Unsafe.SizeOf<DRIVE_LAYOUT_INFORMATION_EX>();
+        var offset = header + Unsafe.SizeOf<DRIVE_LAYOUT_INFORMATION_GPT>();
+        var stride = Unsafe.SizeOf<PARTITION_INFORMATION_EX>();
+        var size = offset + 4 * stride;
+        while (true)
+        {
+            var buffer = ArrayPool<byte>.Shared.Rent(size);
             try
             {
-                if (!UnsafeNativeMethods.DeviceIoControl(disk,
-                                                         NativeConstants.IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
-                                                         0,
-                                                         0U,
-                                                         ref buffer[0],
-                                                         (uint)buffer.Length,
-                                                         out var arglpBytesReturned,
-                                                         0))
+                var response = query(buffer);
+                error = response.Error;
+                if (error is NativeConstants.ERROR_INSUFFICIENT_BUFFER or moreData)
                 {
-                    if (Marshal.GetLastWin32Error() == NativeConstants.ERROR_INSUFFICIENT_BUFFER)
-                    {
-                        max_partitions *= 2;
-                        continue;
-                    }
-
-                    return null;
-                }
-
-                ref readonly var layout = ref buffer.CastRef<DRIVE_LAYOUT_INFORMATION_EX>();
-
-                if (layout.PartitionCount > max_partitions)
-                {
-                    max_partitions *= 2;
+                    size = checked(buffer.Length * 2);
                     continue;
                 }
 
-                var partitions = MemoryMarshal
-                    .Cast<byte, PARTITION_INFORMATION_EX>(buffer.AsSpan(Unsafe.SizeOf<DRIVE_LAYOUT_INFORMATION_EX>() + Unsafe.SizeOf<DRIVE_LAYOUT_INFORMATION_GPT>()))
-[..layout.PartitionCount];
+                if (error != 0)
+                {
+                    return false;
+                }
 
-                if (layout.PartitionStyle == PARTITION_STYLE.MBR)
+                if (response.Bytes < offset || response.Bytes > buffer.Length)
                 {
-                    ref readonly var mbr = ref buffer.AsSpan(Unsafe.SizeOf<DRIVE_LAYOUT_INFORMATION_EX>()).CastRef<DRIVE_LAYOUT_INFORMATION_MBR>();
-                    return new DriveLayoutInformationMBR(layout, partitions, mbr);
+                    error = invalidData;
+                    return false;
                 }
-                else if (layout.PartitionStyle == PARTITION_STYLE.GPT)
+
+                ref readonly var layout = ref buffer.CastRef<DRIVE_LAYOUT_INFORMATION_EX>();
+                if ((uint)layout.PartitionCount > (uint)((response.Bytes - offset) / stride))
                 {
-                    ref readonly var gpt = ref buffer.AsSpan(Unsafe.SizeOf<DRIVE_LAYOUT_INFORMATION_EX>()).CastRef<DRIVE_LAYOUT_INFORMATION_GPT>();
-                    return new DriveLayoutInformationGPT(layout, partitions, gpt);
+                    error = invalidData;
+                    return false;
                 }
-                else
+
+                var partitions = MemoryMarshal.Cast<byte, PARTITION_INFORMATION_EX>(
+                    buffer.AsSpan(offset, layout.PartitionCount * stride));
+                result = layout.PartitionStyle switch
                 {
-                    return new DriveLayoutInformationType(layout, partitions);
-                }
+                    PARTITION_STYLE.MBR => new DriveLayoutInformationMBR(layout, partitions, buffer.AsSpan(header).CastRef<DRIVE_LAYOUT_INFORMATION_MBR>()),
+                    PARTITION_STYLE.GPT => new DriveLayoutInformationGPT(layout, partitions, buffer.AsSpan(header).CastRef<DRIVE_LAYOUT_INFORMATION_GPT>()),
+                    _ => new DriveLayoutInformationType(layout, partitions)
+                };
+                return true;
             }
             finally
             {
@@ -4662,6 +4699,66 @@ Currently, the following application has files open on this volume:
         {
             return [];
         }
+    }
+
+    /// <summary>Returns a complete snapshot of matching volumes or throws if membership cannot be determined.</summary>
+    /// <remarks>Each value includes every extent, including those on other disks. No handles are retained.</remarks>
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    public static IReadOnlyDictionary<string, DiskExtent[]> GetDiskVolumeSnapshot(uint diskNumber, CancellationToken token)
+        => CollectDiskVolumes(diskNumber, VolumeEnumerator.Volumes, name =>
+        {
+            using var volume = new DiskDevice(name.TrimEnd('\\'), 0);
+            return volume.StorageDeviceNumber?.DeviceType == DeviceType.CdRom
+                ? null
+                : GetVerifiedVolumeExtents(volume.SafeFileHandle);
+        }, token);
+
+    /// <summary>Reads all reported volume extents, rejecting incomplete or empty device replies.</summary>
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    public static DiskExtent[] GetVerifiedVolumeExtents(SafeFileHandle volume)
+        => ParseVolumeExtents(DeviceIoControl(volume, NativeConstants.IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, default, 776));
+
+    internal static DiskExtent[] ParseVolumeExtents(ReadOnlySpan<byte> buffer)
+    {
+        if (buffer.Length <= 8 || (buffer.Length - 8) % 24 != 0
+            || BitConverter.ToUInt32(buffer[..4].ToArray(), 0) != (buffer.Length - 8) / 24)
+        {
+            throw new InvalidDataException("Incomplete volume extent response.");
+        }
+
+        return MemoryMarshal.Cast<byte, DiskExtent>(buffer[8..]).ToArray();
+    }
+
+    internal static IReadOnlyDictionary<string, DiskExtent[]> CollectDiskVolumes(uint diskNumber,
+        IEnumerable<string> names, Func<string, DiskExtent[]?> query, CancellationToken token)
+    {
+        var result = new Dictionary<string, DiskExtent[]>(StringComparer.OrdinalIgnoreCase);
+        token.ThrowIfCancellationRequested();
+        foreach (var name in names.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                var extents = query(name);
+                if (extents is { Length: 0 })
+                {
+                    throw new InvalidDataException("No disk extents.");
+                }
+
+                if (extents is not null && Array.Exists(extents, extent => extent.DiskNumber == diskNumber))
+                {
+                    result.Add(name, extents);
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                token.ThrowIfCancellationRequested();
+                throw new IOException($"Cannot determine disk membership for {name}.", ex);
+            }
+        }
+
+        token.ThrowIfCancellationRequested();
+        return result;
     }
 
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]

@@ -21,6 +21,38 @@ public static class SectorGeometry
     private const int SectorSize = 4096;
 
     [Theory]
+    [InlineData(Ownership.None)]
+    [InlineData(Ownership.Dispose)]
+    public static void VerifiedHandleGeometryFallback(Ownership ownership)
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            using (var file = File.Create(path))
+            {
+                file.SetLength(Capacity);
+            }
+
+            using var device = new IO.Devices.DiskDevice(path, FileAccess.Read);
+            var handle = device.SafeFileHandle;
+            Assert.Throws<IOException>(() => device.OpenPhysicalDiskAsDiscUtilsDisk(Ownership.None));
+            using (var disk = device.OpenPhysicalDiskAsDiscUtilsDisk(ownership, allowDetection: true))
+            {
+                // A regular file lacks disk length IOCTLs. Exercise the same
+                // stream geometry detection used by the native path factory.
+                Assert.NotNull(disk.Geometry);
+                Assert.False(handle.IsClosed);
+            }
+
+            Assert.Equal(ownership == Ownership.Dispose, handle.IsClosed);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Theory]
     [InlineData(".BIN", 2048)]
     [InlineData(".iso", 2048)]
     [InlineData(".nrg", 2048)]

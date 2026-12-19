@@ -27,30 +27,41 @@ public sealed class GlobalCriticalMutex : IDisposable
 
     public bool WasAbandoned { get; }
 
-    public GlobalCriticalMutex()
-    {
+    public GlobalCriticalMutex() : this(default) { }
 
+    /// <summary>Acquire the global lock on this thread, observing cancellation while queued.</summary>
+    public GlobalCriticalMutex(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
         mutex = new Mutex(initiallyOwned: true, name: GlobalCriticalSectionMutexName, createdNew: out var createdNew);
 
         try
         {
             if (!createdNew)
             {
-                mutex.WaitOne();
+                if (!cancellationToken.CanBeCanceled)
+                {
+                    mutex.WaitOne();
+                }
+                else if (WaitHandle.WaitAny([mutex, cancellationToken.WaitHandle]) == 1)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
             }
         }
-
         catch (AbandonedMutexException)
         {
             WasAbandoned = true;
         }
-
+        catch (OperationCanceledException)
+        {
+            mutex.Dispose();
+            throw;
+        }
         catch (Exception ex)
         {
             mutex.Dispose();
-
             throw new Exception("Error entering global critical section for Arsenal Image Mounter driver", ex);
-
         }
     }
 

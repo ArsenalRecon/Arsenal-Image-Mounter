@@ -157,7 +157,25 @@ public abstract class DevioServiceBase(IDevioProvider devioProvider, bool ownsPr
     public event EventHandler? ServiceShutdown;
 
     protected virtual void OnServiceShutdown(EventArgs e)
-        => ServiceShutdown?.Invoke(this, e);
+    {
+        if (this is not DevioTcpService)
+        {
+            ServiceShutdown?.Invoke(this, e);
+            return;
+        }
+
+        foreach (EventHandler handler in ServiceShutdown?.GetInvocationList() ?? [])
+        {
+            try
+            {
+                handler(this, e);
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine(ex);
+            }
+        }
+    }
 
     /// <summary>
     /// Event raised when an unhandled exception occurs in service thread and thread is about to terminate,
@@ -168,13 +186,31 @@ public abstract class DevioServiceBase(IDevioProvider devioProvider, bool ownsPr
 
     protected virtual void OnServiceUnhandledException(ThreadExceptionEventArgs e)
     {
-        ServiceUnhandledException?.Invoke(this, e);
+        if (this is DevioTcpService)
+        {
+            foreach (ThreadExceptionEventHandler handler in ServiceUnhandledException?.GetInvocationList() ?? [])
+            {
+                try
+                {
+                    handler(this, e);
+                }
+                catch (Exception ex)
+                {
+                    Trace.WriteLine(ex);
+                }
+            }
+        }
+        else
+        {
+            ServiceUnhandledException?.Invoke(this, e);
+        }
+
         if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
             && HasDiskDevice
             && ForceRemoveDiskDeviceOnCrash
             && ScsiAdapter is not null)
         {
-            ScsiAdapter.RemoveDevice(diskDeviceNumber);
+            RemoveDevice();
         }
     }
 
@@ -208,33 +244,39 @@ public abstract class DevioServiceBase(IDevioProvider devioProvider, bool ownsPr
     /// </summary>
     public virtual bool StartServiceThread()
     {
-        using var ServiceReadyEvent = new ManualResetEvent(initialState: false);
-        using var ServiceInitFailedEvent = new ManualResetEvent(initialState: false);
-
-        void ServiceReadyHandler(object? sender, EventArgs e) => ServiceReadyEvent.Set();
-        void ServiceInitFailedHandler(object? sender, EventArgs e) => ServiceInitFailedEvent.Set();
+        var startup = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void ServiceReadyHandler(object? sender, EventArgs e) => startup.TrySetResult(true);
+        void ServiceInitFailedHandler(object? sender, EventArgs e) => startup.TrySetResult(false);
 
         ServiceReady += ServiceReadyHandler;
         ServiceInitFailed += ServiceInitFailedHandler;
-
-        ServiceThread = new Thread(ServiceThreadProcedure);
-        ServiceThread.Start();
-        WaitHandle.WaitAny([ServiceReadyEvent, ServiceInitFailedEvent]);
-
-        ServiceReady -= ServiceReadyHandler;
-        ServiceInitFailed -= ServiceInitFailedHandler;
-
-        return ServiceReadyEvent.WaitOne(0);
+        try
+        {
+            ServiceThread = new Thread(() => ServiceThreadProcedure(startup));
+            ServiceThread.Start();
+            startup.Task.Wait(startupCancellation);
+            return startup.Task.GetAwaiter().GetResult();
+        }
+        finally
+        {
+            ServiceReady -= ServiceReadyHandler;
+            ServiceInitFailed -= ServiceInitFailedHandler;
+        }
     }
 
-    private void ServiceThreadProcedure()
+    private void ServiceThreadProcedure(TaskCompletionSource<bool> startup)
     {
         try
         {
             RunService();
         }
+        catch (Exception ex) when (!startup.Task.IsCompleted)
+        {
+            Exception = ex;
+        }
         finally
         {
+            startup.TrySetResult(false);
             Dispose();
         }
     }
@@ -315,6 +357,51 @@ public abstract class DevioServiceBase(IDevioProvider devioProvider, bool ownsPr
     /// to create a read-only virtual disk device.</param>
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public virtual void StartServiceThreadAndMount(ScsiAdapter scsiAdapter, DeviceFlags flags)
+        => Mount(scsiAdapter, flags, null, default);
+
+    /// <summary>
+    /// Starts this service and mounts on the calling thread. Cancellation interrupts managed
+    /// waits, never an in-flight driver call. The attachment owner must undo any assigned
+    /// device on failure. Use once per service instance, from a worker thread.
+    /// </summary>
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    public virtual void StartServiceThreadAndMount(ScsiAdapter scsiAdapter, DeviceFlags flags,
+                                                  DeviceAttachment attachment, CancellationToken cancellationToken)
+        => Mount(scsiAdapter, flags, attachment ?? throw new ArgumentNullException(nameof(attachment)), cancellationToken);
+
+    private readonly object assignmentGate = new();
+    private bool releaseStarted;
+
+    private AdapterAssignments.Assignment? assignment;
+    private Task? removal;
+
+    internal void AcceptLegacyDevice(AdapterAssignments.Assignment device)
+    {
+        lock (assignmentGate)
+        {
+            if (releaseStarted)
+            {
+                throw new ObjectDisposedException(GetType().Name);
+            }
+
+            assignment = device;
+            diskDeviceNumber = device.Reply.DeviceNumber;
+        }
+    }
+
+    private void BeginRelease()
+    {
+        lock (assignmentGate)
+        {
+            releaseStarted = true;
+        }
+    }
+
+    private CancellationToken startupCancellation;
+
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    private void Mount(ScsiAdapter scsiAdapter, DeviceFlags flags,
+                       DeviceAttachment? attachment, CancellationToken cancellationToken)
     {
 #if NET7_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(scsiAdapter);
@@ -324,7 +411,25 @@ public abstract class DevioServiceBase(IDevioProvider devioProvider, bool ownsPr
             ?? throw new ArgumentNullException(nameof(scsiAdapter));
 #endif
 
-        if (!StartServiceThread())
+        cancellationToken.ThrowIfCancellationRequested();
+        bool started;
+        try
+        {
+            // Keep dispatch to service-specific implementations of StartServiceThread.
+            startupCancellation = cancellationToken;
+            started = StartServiceThread();
+        }
+        catch (OperationCanceledException)
+        {
+            OnStopServiceThread(EventArgs.Empty);
+            throw;
+        }
+        finally
+        {
+            startupCancellation = default;
+        }
+
+        if (!started)
         {
             if (Exception is null)
             {
@@ -346,7 +451,12 @@ public abstract class DevioServiceBase(IDevioProvider devioProvider, bool ownsPr
                                      NativePath: false,
                                      WriteOverlayFilename: WriteOverlayImageName,
                                      WriteOverlayNativePath: false,
-                                     DeviceNumber: ref diskDeviceNumber);
+                                     DeviceNumber: ref diskDeviceNumber,
+                                     attachment: attachment,
+                                     token: cancellationToken,
+                                     accept: AcceptLegacyDevice);
+
+            cancellationToken.ThrowIfCancellationRequested();
 
             OnDiskDeviceCreated(EventArgs.Empty);
 
@@ -360,6 +470,11 @@ public abstract class DevioServiceBase(IDevioProvider devioProvider, bool ownsPr
                 // In case it already happened before event handler was registered
                 AIMWrFltrDiffFullEventSignalled(null, EventArgs.Empty);
             }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            OnStopServiceThread(EventArgs.Empty);
+            throw;
         }
         catch (Exception ex)
         {
@@ -456,43 +571,7 @@ public abstract class DevioServiceBase(IDevioProvider devioProvider, bool ownsPr
     /// </summary>
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     protected void RemoveDeviceAndStopServiceThread()
-    {
-        Trace.WriteLine($"Notifying service stopping for device {diskDeviceNumber:X6}...");
-
-        OnServiceStopping(EventArgs.Empty);
-
-        Trace.WriteLine($"Removing device {diskDeviceNumber:X6}...");
-
-        var i = 1;
-
-        for (; ; )
-        {
-            try
-            {
-                ScsiAdapter?.RemoveDevice(diskDeviceNumber);
-
-                Trace.WriteLine($"Device {diskDeviceNumber:X6} removed.");
-
-                break;
-            }
-            catch (Win32Exception ex) when (i < 40 && ex.NativeErrorCode == NativeConstants.ERROR_ACCESS_DENIED)
-            {
-                Trace.WriteLine($"Access denied attempting to remove device {diskDeviceNumber:X6}, retrying...");
-
-                i += 1;
-                Thread.Sleep(100);
-                continue;
-            }
-            catch (Win32Exception ex) when (ex.NativeErrorCode == NativeConstants.ERROR_FILE_NOT_FOUND)
-            {
-                Trace.WriteLine($"Attempt to remove non-existent device {diskDeviceNumber:X6}");
-
-                EmergencyStopServiceThread();
-
-                break;
-            }
-        }
-    }
+        => RemoveDeviceAndStopServiceThreadAsync(default).GetAwaiter().GetResult();
 
     /// <summary>
     /// Dismounts an Arsenal Image Mounter Disk Device created by StartServiceThreadAndMount(). If device
@@ -501,41 +580,24 @@ public abstract class DevioServiceBase(IDevioProvider devioProvider, bool ownsPr
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     protected async Task RemoveDeviceAndStopServiceThreadAsync(CancellationToken cancellationToken)
     {
-        Trace.WriteLine($"Notifying service stopping for device {diskDeviceNumber:X6}...");
-
+        BeginRelease();
         OnServiceStopping(EventArgs.Empty);
+        if (assignment is null)
+        {
+            EmergencyStopServiceThread();
+            return;
+        }
 
-        Trace.WriteLine($"Removing device {diskDeviceNumber:X6}...");
-
-        var i = 1;
-
-        for (; ; )
+        for (var attempt = 1; ; attempt++)
         {
             try
             {
-                ScsiAdapter?.RemoveDevice(diskDeviceNumber);
-
-                Trace.WriteLine($"Device {diskDeviceNumber:X6} removed.");
-
-                break;
+                await RemoveAssignedAsync(false).ConfigureAwait(false);
+                return;
             }
-            catch (Win32Exception ex) when (i < 40 && ex.NativeErrorCode == NativeConstants.ERROR_ACCESS_DENIED)
+            catch (Win32Exception ex) when (attempt < 40 && ex.NativeErrorCode == NativeConstants.ERROR_ACCESS_DENIED)
             {
-                Trace.WriteLine($"Access denied attempting to remove device {diskDeviceNumber:X6}, retrying...");
-
-                i += 1;
-
                 await Task.Delay(100, cancellationToken).ConfigureAwait(false);
-
-                continue;
-            }
-            catch (Win32Exception ex) when (ex.NativeErrorCode == NativeConstants.ERROR_FILE_NOT_FOUND)
-            {
-                Trace.WriteLine($"Attempt to remove non-existent device {diskDeviceNumber:X6}");
-
-                EmergencyStopServiceThread();
-
-                break;
             }
         }
     }
@@ -663,149 +725,130 @@ public abstract class DevioServiceBase(IDevioProvider devioProvider, bool ownsPr
 
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public virtual void RemoveDevice()
-        => ScsiAdapter?.RemoveDevice(DiskDeviceNumber);
+        => RemoveAssignedAsync(false).GetAwaiter().GetResult();
 
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public virtual void RemoveDeviceSafe()
-        => ScsiAdapter?.RemoveDeviceSafe(DiskDeviceNumber);
+        => RemoveAssignedAsync(true).GetAwaiter().GetResult();
+
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    private Task RemoveAssignedAsync(bool safe)
+    {
+        lock (assignmentGate)
+        {
+            if (removal is { IsCompleted: false })
+            {
+                return removal;
+            }
+
+            if (assignment is not { } target)
+            {
+                return Task.CompletedTask;
+            }
+
+            releaseStarted = true;
+            return removal = Task.Run(() =>
+            {
+                RemoveAssignment(target, safe);
+                lock (assignmentGate)
+                {
+                    if (ReferenceEquals(target, assignment))
+                    {
+                        assignment = null;
+                        diskDeviceNumber = uint.MaxValue;
+                    }
+                }
+
+                EmergencyStopServiceThread();
+            });
+        }
+    }
+
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    internal virtual void RemoveAssignment(AdapterAssignments.Assignment target, bool safe)
+        => (ScsiAdapter ?? throw new InvalidOperationException()).RemoveAssigned(target, safe);
 
     #region IDisposable Support
     public bool IsDisposed { get; private set; } // To detect redundant calls
 
     // IDisposable
+    internal virtual ValueTask DrainAsync() => default;
+
+    private readonly TaskCompletionSource<bool> disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int disposingStarted;
+    private readonly AsyncLocal<bool> inDisposal = new();
+
     protected virtual void Dispose(bool disposing)
     {
-        if (!IsDisposed)
+        if (disposing)
         {
-            if (disposing)
+            DisposeOnceAsync(false).GetAwaiter().GetResult();
+        }
+    }
+
+    private async Task DisposeOnceAsync(bool asynchronous)
+    {
+        BeginRelease();
+        if (Interlocked.Exchange(ref disposingStarted, 1) != 0)
+        {
+            if (!inDisposal.Value && ServiceThread != Thread.CurrentThread)
             {
-#if NETSTANDARD || NETCOREAPP
-                // On non-Windows systems, we have never a mounted device
-                // but only the server end of devio service.
-                if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                await disposed.Task.ConfigureAwait(false);
+            }
+
+            return;
+        }
+
+        inDisposal.Value = true;
+        try
+        {
+            AIMWrFltrDiffFullEvent?.Dispose();
+            try
+            {
+                if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows) && HasDiskDevice)
                 {
-                    try
+                    if (asynchronous)
                     {
-                        OnStopServiceThread(EventArgs.Empty);
+                        await DismountAndStopServiceThreadAsync().ConfigureAwait(false);
                     }
-                    catch
-                    {
-                    }
-
-                    return;
-                }
-
-#endif
-
-                // TODO: dispose managed state (managed objects).
-                AIMWrFltrDiffFullEvent?.Dispose();
-
-                if (HasDiskDevice)
-                {
-                    try
+                    else
                     {
                         DismountAndStopServiceThread();
-                    }
-                    catch
-                    {
                     }
                 }
                 else
                 {
-                    try
-                    {
-                        OnStopServiceThread(EventArgs.Empty);
-                    }
-                    catch
-                    {
-                    }
-                }
-
-                if (OwnsProvider)
-                {
-                    DevioProvider?.Dispose();
-                }
-            }
-
-            // TODO: free unmanaged resources (unmanaged objects) and override Finalize() below.
-
-            // TODO: set large fields to null.
-            DevioProvider = null!;
-        }
-
-        IsDisposed = true;
-    }
-
-    public virtual async ValueTask DisposeAsync()
-    {
-        if (IsDisposed)
-        {
-            return;
-        }
-
-        try
-        {
-#if NETSTANDARD || NETCOREAPP
-            // On non-Windows systems, we have never a mounted device
-            // but only the server end of devio service.
-            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-            {
-                try
-                {
                     OnStopServiceThread(EventArgs.Empty);
                 }
-                catch
-                {
-                }
-
-                GC.SuppressFinalize(this);
-
-                return;
             }
-
-#endif
-
-            // TODO: dispose managed state (managed objects).
-            AIMWrFltrDiffFullEvent?.Dispose();
-
-            if (HasDiskDevice)
+            catch (Exception ex)
             {
-                try
-                {
-                    await DismountAndStopServiceThreadAsync().ConfigureAwait(false);
-                }
-                catch
-                {
-                }
-            }
-            else
-            {
-                try
-                {
-                    OnStopServiceThread(EventArgs.Empty);
-                }
-                catch
-                {
-                }
+                Trace.WriteLine(ex);
             }
 
+            await DrainAsync().ConfigureAwait(false);
             if (OwnsProvider && DevioProvider is not null)
             {
-                await DevioProvider.DisposeAsync().ConfigureAwait(false);
+                if (asynchronous)
+                {
+                    await DevioProvider.DisposeAsync().ConfigureAwait(false);
+                }
+                else
+                {
+                    DevioProvider.Dispose();
+                }
             }
         }
         finally
         {
-            // TODO: free unmanaged resources (unmanaged objects) and override Finalize() below.
-
-            // TODO: set large fields to null.
             DevioProvider = null!;
-
             IsDisposed = true;
-
+            disposed.TrySetResult(true);
             GC.SuppressFinalize(this);
         }
     }
+
+    public virtual ValueTask DisposeAsync() => new(DisposeOnceAsync(true));
 
     // TODO: override Finalize() only if Dispose(ByVal disposing As Boolean) above has code to free unmanaged resources.
     ~DevioServiceBase()

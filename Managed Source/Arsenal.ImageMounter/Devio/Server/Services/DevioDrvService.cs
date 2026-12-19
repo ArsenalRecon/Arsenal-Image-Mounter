@@ -80,7 +80,7 @@ public partial class DevioDrvService(string objectName, IDevioProvider devioProv
     /// </summary>
     public int ParallelIoLimit { get; set; } = Environment.ProcessorCount * 3 / 4;
 
-    private bool isConnected;
+    private int isConnected;
 
     private static Guid GetNextRandomValue() => NativeCalls.GenRandomGuid();
 
@@ -177,301 +177,195 @@ public partial class DevioDrvService(string objectName, IDevioProvider devioProv
 #endif
     }
 
-    private long totalAllocatedBuffers;
+    private readonly object exchangeGate = new();
+    private readonly AsyncLocal<bool> inExchange = new();
+    private bool stopping;
+    private bool started;
 
-    private void StartNewIoExchange()
+    internal bool QueueExchange(Func<CancellationToken, Task> run, bool first = false)
+    {
+        lock (exchangeGate)
+        {
+            if (stopping || (first ? started : ioExchangeBufferCounter >= ParallelIoLimit))
+            {
+                return false;
+            }
+
+            started = true;
+            closedEvent.Reset();
+            ioExchangeBufferCounter++;
+        }
+
+        try
+        {
+            _ = Task.Run(async () =>
+            {
+                inExchange.Value = true;
+                try
+                {
+                    await run(cancellation.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    Trace.WriteLine(ex);
+                    EmergencyStopServiceThread();
+                }
+                finally
+                {
+                    inExchange.Value = false;
+                    ReleaseExchange();
+                }
+            });
+            return true;
+        }
+        catch
+        {
+            EmergencyStopServiceThread();
+            ReleaseExchange();
+            throw;
+        }
+    }
+
+    private void ReleaseExchange()
+    {
+        lock (exchangeGate)
+        {
+            if (--ioExchangeBufferCounter != 0 || !stopping)
+            {
+                return;
+            }
+
+            closedEvent.Set();
+        }
+
+        if (Interlocked.Exchange(ref isConnected, 0) != 0)
+        {
+            try
+            {
+                OnClientDisconnected(EventArgs.Empty);
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine(ex);
+            }
+        }
+    }
+
+    private int Submit(uint code, nint id, int size, nint overlapped, EventWaitHandle completion)
+    {
+        lock (exchangeGate)
+        {
+            if (stopping)
+            {
+                throw new OperationCanceledException();
+            }
+
+            completion.Reset();
+            unsafe
+            {
+                *(NativeOverlapped*)overlapped = new NativeOverlapped
+                {
+                    EventHandle = completion.SafeWaitHandle.DangerousGetHandle()
+                };
+            }
+
+            return DevioDrvServiceInterop.DeviceIoControl(device!, code, id, IntPtr.Size,
+                                                         size == 0 ? 0 : id, size, 0, overlapped)
+                ? NativeConstants.NO_ERROR : Marshal.GetLastWin32Error();
+        }
+    }
+
+    private async Task RunExchangeAsync(CancellationToken cancellationToken, TaskCompletionSource<bool>? startup = null)
     {
         const uint IOCTL_DEVIODRV_LOCK_MEMORY = unchecked((uint)(((0x8372) << 16) | (((0x0001) | (0x0002)) << 14) | ((0x8D1) << 2) | (2)));
         const uint IOCTL_DEVIODRV_EXCHANGE_IO = unchecked((uint)(((0x8372) << 16) | (((0x0001) | (0x0002)) << 14) | ((0x8D0) << 2) | (2)));
 
-        device = device ?? throw new InvalidOperationException();
+        var bufferSize = initialBufferSize;
+        var sendInfo = startup is not null;
+        using var memoryEvent = new ManualResetEvent(false);
+        using var requestEvent = new ManualResetEvent(false);
+        using var memory = new HGlobalBuffer(DevioDrvServiceInterop.SizeOfNativeOverlapped);
+        using var request = new HGlobalBuffer(DevioDrvServiceInterop.SizeOfNativeOverlapped);
 
-        var cleanedUp = 0;
-
-        var cancellationToken = cancellation.Token;
-
-        MemoryMappedViewAccessor mapView = null!;
-
-        MemoryManager<byte> mapMemoryManager = null!;
-
-        Memory<byte> mapMemory;
-
-        long bufferSize;
-
-        EventWaitHandle memoryEvent = null!;
-
-        HGlobalBuffer memoryOverlappedMem = null!;
-
-        nint memoryOverlapped;
-
-        EventWaitHandle requestEvent = null!;
-
-        HGlobalBuffer requestOverlappedMem = null!;
-
-        nint requestOverlapped;
-
-        RegisteredWaitHandle registeredHandle = null!;
-
-        var serviceNumber = Interlocked.Increment(ref ioExchangeBufferCounter);
-
-        closedEvent.Reset();
-
-#if DEBUG
-        Trace.WriteLine($"Starting I/O exchange number {serviceNumber}...");
-#endif
-
-        bufferSize = initialBufferSize;
-
-        nint bufferId;
-
-        cancellationToken.Register(CleanupIoExchange);
-
-        var initializationDone = serviceNumber == 1
-            ? new ManualResetEventSlim(initialState: false)
-            : null;
-
-        try
+        while (true)
         {
-            using var mapping = MemoryMappedFile.CreateNew(null,
-                                                           bufferSize,
-                                                           MemoryMappedFileAccess.ReadWrite,
-                                                           MemoryMappedFileOptions.None,
-                                                           HandleInheritability.None);
-
-            mapView = mapping.CreateViewAccessor();
-
-            var totalAllocated = Interlocked.Add(ref totalAllocatedBuffers, mapView.Capacity);
-
-            bufferId = mapView.SafeMemoryMappedViewHandle.DangerousGetHandle();
-
-            mapMemoryManager = mapView.SafeMemoryMappedViewHandle.GetMemoryManager(ownsBuffer: false);
-
-            mapMemory = mapMemoryManager.Memory;
-
-            var maxTransferSize = (int)(mapView.Capacity - IMDPROXY_HEADER_SIZE);
-
-            Trace.WriteLine($"Parallel count: {serviceNumber}/{ioExchangeBufferCounter}, total allocated buffers {SizeFormatting.FormatBytes(totalAllocated)}.");
-
-            memoryEvent = new ManualResetEvent(initialState: false);
-
-            memoryOverlappedMem = new HGlobalBuffer(DevioDrvServiceInterop.SizeOfNativeOverlapped);
-
-            memoryOverlapped = memoryOverlappedMem.DangerousGetHandle();
-
-            requestEvent = new AutoResetEvent(initialState: false);
-
-            requestOverlappedMem = new HGlobalBuffer(DevioDrvServiceInterop.SizeOfNativeOverlapped);
-
-            requestOverlapped = requestOverlappedMem.DangerousGetHandle();
-
-            unsafe
+            cancellationToken.ThrowIfCancellationRequested();
+            using var mapping = MemoryMappedFile.CreateNew(null, bufferSize, MemoryMappedFileAccess.ReadWrite,
+                                                          MemoryMappedFileOptions.None, HandleInheritability.None);
+            using var view = mapping.CreateViewAccessor();
+            using var manager = view.SafeMemoryMappedViewHandle.GetMemoryManager(ownsBuffer: false);
+            var mapMemory = manager.Memory;
+            var id = view.SafeMemoryMappedViewHandle.DangerousGetHandle();
+            var status = Submit(IOCTL_DEVIODRV_LOCK_MEMORY, id, mapMemory.Length, memory.DangerousGetHandle(), memoryEvent);
+            if (status != NativeConstants.ERROR_IO_PENDING)
             {
-                ((NativeOverlapped*)memoryOverlapped)->EventHandle = memoryEvent.SafeWaitHandle.DangerousGetHandle();
-                ((NativeOverlapped*)requestOverlapped)->EventHandle = requestEvent.SafeWaitHandle.DangerousGetHandle();
+                throw new IOException("Driver did not retain the memory lock.", new Win32Exception(status));
             }
 
-            if (!DevioDrvServiceInterop.DeviceIoControl(hDevice: device,
-                                                        dwIoControlCode: IOCTL_DEVIODRV_LOCK_MEMORY,
-                                                        lpBufferId: bufferId,
-                                                        nBufferIdSize: IntPtr.Size,
-                                                        lpDataBuffer: bufferId,
-                                                        nDataBufferSize: mapMemory.Length,
-                                                        lpBytesReturned: 0,
-                                                        lpOverlapped: memoryOverlapped)
-                && Marshal.GetLastWin32Error() != NativeConstants.ERROR_IO_PENDING)
-            {
-                throw new IOException($"Service number {serviceNumber}: Lock memory request failed", new Win32Exception());
-            }
-
-            if (memoryEvent.WaitOne(0))
-            {
-                Trace.WriteLine($"Service number {serviceNumber} exit by server.");
-
-                CleanupIoExchange();
-
-                return;
-            }
-
-            if (serviceNumber == 1)
-            {
-                mapView.SafeMemoryMappedViewHandle.Write(0, IMDPROXY_REQ.IMDPROXY_REQ_INFO);
-
-                SendInfo(mapMemory.Span);
-            }
-            else
-            {
-                mapView.SafeMemoryMappedViewHandle.Write(0, IMDPROXY_REQ.IMDPROXY_REQ_NULL);
-            }
-
-            var initializedWaitEvent = initializationDone;
-
-            registeredHandle = ThreadPool.RegisterWaitForSingleObject(requestEvent,
-                                                                      IoComplete,
-                                                                      null,
-                                                                      Timeout.Infinite,
-                                                                      executeOnlyOnce: false);
-
-            if (!DevioDrvServiceInterop.DeviceIoControl(hDevice: device,
-                                                        dwIoControlCode: IOCTL_DEVIODRV_EXCHANGE_IO,
-                                                        lpBufferId: bufferId,
-                                                        nBufferIdSize: IntPtr.Size,
-                                                        lpDataBuffer: 0,
-                                                        nDataBufferSize: 0,
-                                                        lpBytesReturned: 0,
-                                                        lpOverlapped: requestOverlapped)
-                && Marshal.GetLastWin32Error() != NativeConstants.ERROR_IO_PENDING)
-            {
-                if (initializedWaitEvent is not null)
-                {
-                    initializedWaitEvent.Wait();
-
-                    if (registeredHandle is null)
-                    {
-                        throw new IOException($"Service number {serviceNumber}: I/O exchange failed", new Win32Exception());
-                    }
-                }
-            }
-
-#if DEBUG
-            Trace.WriteLine($"Service number {serviceNumber}: I/O exchange buffer initialized, waiting for request.");
-#endif
-        }
-        catch
-        {
-            CleanupIoExchange();
-
-            throw;
-        }
-        
-        async void IoComplete(object? state, bool timeout)
-        {
-            var concurrentCount = Interlocked.Increment(ref concurrentRequestsCounter);
-
+            var pending = false;
             try
             {
-                if (device.IsClosed)
+                if (sendInfo)
                 {
-                    Trace.WriteLine($"Service number {serviceNumber}: Device closed by client, shutting down.");
-
-                    CleanupIoExchange();
-
-                    return;
+                    view.SafeMemoryMappedViewHandle.Write(0, IMDPROXY_REQ.IMDPROXY_REQ_INFO);
+                    SendInfo(mapMemory.Span);
+                    sendInfo = false;
+                }
+                else
+                {
+                    view.SafeMemoryMappedViewHandle.Write(0, IMDPROXY_REQ.IMDPROXY_REQ_NULL);
                 }
 
-                var err = NativeConstants.NO_ERROR;
-
-                if (!DevioDrvServiceInterop.GetOverlappedResult(device, requestOverlapped, out _, bWait: true))
+                while (true)
                 {
-                    err = Marshal.GetLastWin32Error();
-                }
-
-                for (; ; )
-                {
-                    if (err == NativeConstants.ERROR_DEV_NOT_EXIST)
+                    var err = Submit(IOCTL_DEVIODRV_EXCHANGE_IO, id, 0, request.DangerousGetHandle(), requestEvent);
+                    pending = err == NativeConstants.ERROR_IO_PENDING;
+                    if (pending || err == NativeConstants.NO_ERROR)
                     {
-                        Trace.WriteLine($"Service number {serviceNumber}: Device closed by server, shutting down.");
+                        startup?.TrySetResult(true);
+                    }
 
-                        device.Dispose();
-
-                        CleanupIoExchange();
-
-                        return;
+                    if (pending)
+                    {
+                        await requestEvent.WaitAsync(Timeout.InfiniteTimeSpan).ConfigureAwait(false);
+                        pending = false;
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (!DevioDrvServiceInterop.GetOverlappedResult(device!, request.DangerousGetHandle(), out _, false))
+                        {
+                            err = Marshal.GetLastWin32Error();
+                        }
+                        else
+                        {
+                            err = NativeConstants.NO_ERROR;
+                        }
                     }
 
                     if (err == NativeConstants.ERROR_INSUFFICIENT_BUFFER)
                     {
-                        if (!DevioDrvServiceInterop.GetOverlappedResult(device, memoryOverlapped, out _, bWait: true)
-                            && Marshal.GetLastWin32Error() != NativeConstants.ERROR_INSUFFICIENT_BUFFER)
-                        {
-                            Trace.WriteLine($"Service number {serviceNumber}: Memory lock completion failed ({Marshal.GetLastWin32Error()})");
-
-                            CleanupIoExchange();
-
-                            return;
-                        }
-
-#if DEBUG
-                        Trace.WriteLine($"Service number {serviceNumber}: Memory buffer too small, reallocating...");
-#endif
-
-                        bufferId = default;
-
-                        mapMemory = default;
-
-                        mapMemoryManager = null!;
-
-                        Interlocked.Add(ref totalAllocatedBuffers, -mapView.Capacity);
-
-                        mapView.Dispose();
-
-                        mapView = null!;
-
-                        bufferSize <<= 1;
-
-                        using var mapping = MemoryMappedFile.CreateNew(null,
-                                                                       bufferSize,
-                                                                       MemoryMappedFileAccess.ReadWrite,
-                                                                       MemoryMappedFileOptions.None,
-                                                                       HandleInheritability.None);
-
-                        mapView = mapping.CreateViewAccessor();
-
-                        var totalAllocated = Interlocked.Add(ref totalAllocatedBuffers, mapView.Capacity);
-
-                        bufferId = mapView.SafeMemoryMappedViewHandle.DangerousGetHandle();
-
-                        mapMemoryManager = mapView.SafeMemoryMappedViewHandle.GetMemoryManager(ownsBuffer: false);
-
-                        mapMemory = mapMemoryManager.Memory;
-
-                        var maxTransferSize = (int)(mapView.Capacity - IMDPROXY_HEADER_SIZE);
-
-                        memoryEvent.Reset();
-
-                        if (DevioDrvServiceInterop.DeviceIoControl(hDevice: device,
-                                                                   dwIoControlCode: IOCTL_DEVIODRV_LOCK_MEMORY,
-                                                                   lpBufferId: bufferId,
-                                                                   nBufferIdSize: IntPtr.Size,
-                                                                   lpDataBuffer: bufferId,
-                                                                   nDataBufferSize: mapMemory.Length,
-                                                                   lpBytesReturned: 0,
-                                                                   lpOverlapped: memoryOverlapped)
-                            || Marshal.GetLastWin32Error() == NativeConstants.ERROR_IO_PENDING)
-                        {
-                            if (memoryEvent.WaitOne(0))
-                            {
-                                Trace.WriteLine($"Service number {serviceNumber} exit by server.");
-
-                                CleanupIoExchange();
-
-                                return;
-                            }
-
-                            Trace.WriteLine($"Parallel count: {serviceNumber}/{ioExchangeBufferCounter}, total allocated buffers {SizeFormatting.FormatBytes(totalAllocated)}.");
-                        }
-                        else
-                        {
-                            err = Marshal.GetLastWin32Error();
-
-                            Trace.WriteLine($"Service number {serviceNumber}: Lock memory request failed ({err})");
-
-                            CleanupIoExchange();
-
-                            return;
-                        }
+                        bufferSize = checked(bufferSize * 2);
+                        break;
                     }
 
-                    if (err == NativeConstants.NO_ERROR)
+                    if (err != NativeConstants.NO_ERROR)
                     {
-                        if (!isConnected)
-                        {
-                            isConnected = true;
-                            OnClientConnected(EventArgs.Empty);
-                        }
+                        throw new IOException("I/O exchange failed.", new Win32Exception(err));
+                    }
 
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (Interlocked.Exchange(ref isConnected, 1) == 0)
+                    {
+                        OnClientConnected(EventArgs.Empty);
+                    }
+
+                    if (Interlocked.Increment(ref concurrentRequestsCounter) >= Volatile.Read(ref ioExchangeBufferCounter)
+                        && DevioProvider.SupportsParallel && !DevioProvider.ForceSingleThread)
+                    {
+                        QueueExchange(token => RunExchangeAsync(token));
+                    }
+
+                    try
+                    {
                         var requestCode = MemoryMarshal.Read<IMDPROXY_REQ>(mapMemory.Span[headerOffset..]);
-
-                        // Trace.WriteLine("Got client request: " & RequestCode.ToString())
 
                         switch (requestCode)
                         {
@@ -488,9 +382,7 @@ public partial class DevioDrvService(string objectName, IDevioProvider devioProv
                                 break;
 
                             case IMDPROXY_REQ.IMDPROXY_REQ_CLOSE:
-                                Trace.WriteLine($"Service number {serviceNumber}: Closing connection.");
-                                device.Dispose();
-                                CleanupIoExchange();
+                                EmergencyStopServiceThread();
                                 return;
 
                             case IMDPROXY_REQ.IMDPROXY_REQ_SHARED:
@@ -498,122 +390,32 @@ public partial class DevioDrvService(string objectName, IDevioProvider devioProv
                                 break;
 
                             default:
-                                Trace.WriteLine($"Service number {serviceNumber}: Unsupported request code: {requestCode}");
+                                Trace.WriteLine($"Unsupported request code: {requestCode}");
                                 err = NativeConstants.ERROR_INVALID_FUNCTION;
                                 MemoryMarshal.Write(mapMemory.Span[headerOffset..], ref err);
                                 break;
                         }
                     }
-
-                    if (device.IsClosed)
+                    finally
                     {
-                        Trace.WriteLine($"Service number {serviceNumber}: Device closed by client, shutting down.");
-                        CleanupIoExchange();
-                        return;
-                    }
-
-                    // Trace.WriteLine("Sending response and waiting for next request.")
-
-                    if (DevioDrvServiceInterop.DeviceIoControl(hDevice: device,
-                                                               dwIoControlCode: IOCTL_DEVIODRV_EXCHANGE_IO,
-                                                               lpBufferId: bufferId,
-                                                               nBufferIdSize: IntPtr.Size,
-                                                               lpDataBuffer: 0,
-                                                               nDataBufferSize: 0,
-                                                               lpBytesReturned: 0,
-                                                               lpOverlapped: requestOverlapped))
-                    {
-                        if (initializationDone is null
-                            && concurrentCount >= ioExchangeBufferCounter
-                            && ioExchangeBufferCounter < ParallelIoLimit
-                            && DevioProvider.SupportsParallel
-                            && !DevioProvider.ForceSingleThread)
-                        {
-                            ThreadPool.QueueUserWorkItem(_ =>
-                            {
-                                try
-                                {
-#if DEBUG
-                                    Trace.WriteLine($"Service number {serviceNumber}: Launching an additional I/O exchange buffer...");
-#endif
-
-                                    StartNewIoExchange();
-                                }
-                                catch (Exception ex)
-                                {
-                                    Trace.WriteLine($"Service number {serviceNumber}: Exception while starting another I/O exchange buffer: {ex.JoinMessages()}");
-                                }
-                            });
-                        }
-
-                        return;
-                    }
-
-                    err = Marshal.GetLastWin32Error();
-
-                    if (err == NativeConstants.ERROR_IO_PENDING)
-                    {
-                        return;
+                        Interlocked.Decrement(ref concurrentRequestsCounter);
                     }
                 }
             }
-            catch (Exception ex)
+            catch
             {
-                Trace.WriteLine($"Service number {serviceNumber}: Exception while dispatching I/O request: {ex.JoinMessages()}");
-
-                CleanupIoExchange();
+                // IRP_MJ_CLEANUP disconnects the server and completes both outstanding IRPs.
+                EmergencyStopServiceThread();
+                throw;
             }
             finally
             {
-                Interlocked.Decrement(ref concurrentRequestsCounter);
-                initializationDone?.Set();
-                initializationDone = null;
-
-                if (device.IsClosed)
+                if (pending)
                 {
-                    _ = cancellation.CancelAsync();
+                    requestEvent.WaitOne();
                 }
-            }
-        }
 
-        void CleanupIoExchange()
-        {
-            if (Interlocked.Exchange(ref cleanedUp, 1) != 0)
-            {
-                return;
-            }
-
-            Trace.WriteLine($"Dispoing I/O exchange number {serviceNumber}...");
-
-            registeredHandle?.Unregister(null);
-            memoryEvent?.Dispose();
-            requestEvent?.Dispose();
-
-            if (mapView is not null)
-            {
-                Interlocked.Add(ref totalAllocatedBuffers, -mapView.Capacity);
-                mapView.Dispose();
-            }
-
-            memoryOverlappedMem?.Dispose();
-            requestOverlappedMem?.Dispose();
-
-            if (Interlocked.Decrement(ref ioExchangeBufferCounter) == 0)
-            {
-                closedEvent.Set();
-            }
-
-            registeredHandle = null!;
-            memoryEvent = null!;
-            requestEvent = null!;
-            mapView = null!;
-            memoryOverlappedMem = null!;
-            requestOverlappedMem = null!;
-
-            if (isConnected)
-            {
-                isConnected = false;
-                OnClientDisconnected(EventArgs.Empty);
+                await memoryEvent.WaitAsync(Timeout.InfiniteTimeSpan).ConfigureAwait(false);
             }
         }
     }
@@ -636,15 +438,48 @@ public partial class DevioDrvService(string objectName, IDevioProvider devioProv
 
         try
         {
-            device = NativeFileIO.CreateFile(ProxyObjectName,
-                                             FileSystemRights.FullControl,
-                                             FileShare.ReadWrite,
-                                             SecurityAttributes: 0,
-                                             NativeConstants.CREATE_NEW,
-                                             FileOptions.Asynchronous,
-                                             TemplateFile: 0);
+            var startup = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!QueueExchange(async token =>
+            {
+                try
+                {
+                    lock (exchangeGate)
+                    {
+                        if (stopping)
+                        {
+                            throw new OperationCanceledException();
+                        }
 
-            StartNewIoExchange();
+                        device = NativeFileIO.CreateFile(ProxyObjectName,
+                                                         FileSystemRights.FullControl,
+                                                         FileShare.ReadWrite,
+                                                         SecurityAttributes: 0,
+                                                         NativeConstants.CREATE_NEW,
+                                                         FileOptions.Asynchronous,
+                                                         TemplateFile: 0);
+                    }
+
+                    await RunExchangeAsync(token, startup).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    startup.TrySetException(ex);
+                    throw;
+                }
+            }, first: true))
+            {
+                throw new InvalidOperationException("Service already started or stopped.");
+            }
+
+            startup.Task.GetAwaiter().GetResult();
+
+            lock (exchangeGate)
+            {
+                if (stopping)
+                {
+                    throw new OperationCanceledException();
+                }
+            }
 
             OnServiceReady(EventArgs.Empty);
 
@@ -652,8 +487,7 @@ public partial class DevioDrvService(string objectName, IDevioProvider devioProv
         }
         catch (Exception ex)
         {
-            device?.Dispose();
-            device = null;
+            EmergencyStopServiceThread();
 
             if (ex is Win32Exception win32Exception
                 && win32Exception.NativeErrorCode == NativeConstants.ERROR_ALREADY_EXISTS)
@@ -674,28 +508,68 @@ public partial class DevioDrvService(string objectName, IDevioProvider devioProv
     }
 
     public override bool WaitForExit(TimeSpan timeout)
-        => closedEvent.WaitOne(timeout);
+        => closedEvent.WaitOne(inExchange.Value ? TimeSpan.Zero : timeout);
 
     public override ValueTask<bool> WaitForExitAsync(TimeSpan timeout)
-        => closedEvent.WaitAsync(timeout);
+        => closedEvent.WaitAsync(inExchange.Value ? TimeSpan.Zero : timeout);
 
     protected override void Dispose(bool disposing)
     {
-        base.Dispose(disposing);
-
-        if (disposing)
+        if (disposing && inExchange.Value)
         {
-            device?.Dispose();
+            QueueDisposal();
+            return;
+        }
+
+        base.Dispose(disposing);
+    }
+
+    public override ValueTask DisposeAsync()
+    {
+        if (!inExchange.Value)
+        {
+            return base.DisposeAsync();
+        }
+
+        QueueDisposal();
+        return default;
+    }
+
+    // A provider or event handler cannot join its own request. Other callers
+    // still join the single disposal task and observe the full drain.
+    private int disposalQueued;
+
+    private void QueueDisposal()
+    {
+        if (Interlocked.Exchange(ref disposalQueued, 1) == 0)
+        {
+            _ = Task.Run(DisposeAfterExchangeAsync);
         }
     }
 
-    public override async ValueTask DisposeAsync()
+    protected override void OnStopServiceThread(EventArgs e)
     {
-        await base.DisposeAsync().ConfigureAwait(false);
+        EmergencyStopServiceThread();
+        base.OnStopServiceThread(e);
+    }
 
-        device?.Dispose();
+    private async Task DisposeAfterExchangeAsync()
+    {
+        try
+        {
+            inExchange.Value = false;
+            await base.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine(ex);
+        }
+    }
 
-        GC.SuppressFinalize(this);
+    internal override async ValueTask DrainAsync()
+    {
+        EmergencyStopServiceThread();
+        await closedEvent.WaitAsync(Timeout.InfiniteTimeSpan).ConfigureAwait(false);
     }
 
     public override void RunService()
@@ -855,7 +729,34 @@ public partial class DevioDrvService(string objectName, IDevioProvider devioProv
 
     protected override void EmergencyStopServiceThread()
     {
+        lock (exchangeGate)
+        {
+            if (stopping)
+            {
+                return;
+            }
+
+            stopping = true;
+            ioExchangeBufferCounter++;
+        }
+
         device?.Dispose();
-        cancellation.CancelAsync();
+        _ = Task.Run(() =>
+        {
+            inExchange.Value = true;
+            try
+            {
+                cancellation.Cancel();
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine(ex);
+            }
+            finally
+            {
+                inExchange.Value = false;
+                ReleaseExchange();
+            }
+        });
     }
 }

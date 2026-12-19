@@ -280,7 +280,11 @@ public static class DiscUtilsInteraction
     public static DiscUtils.Raw.Disk OpenPhysicalDiskAsDiscUtilsDisk(this DiskDevice diskDevice, Ownership ownsStream)
         => OpenPhysicalDiskAsDiscUtilsDisk(diskDevice, ownsStream, allowDetection: false);
 
-    internal static DiscUtils.Raw.Disk OpenPhysicalDiskAsDiscUtilsDisk(this DiskDevice diskDevice, Ownership ownsStream, bool allowDetection)
+    /// <summary>Opens a raw disk over an existing device without reopening its path.</summary>
+    /// <param name="diskDevice">The open device.</param>
+    /// <param name="ownsStream">Dispose transfers ownership, including on failure. None leaves the device with the caller.</param>
+    /// <param name="allowDetection">Allow stream-based geometry detection if native geometry is unavailable.</param>
+    public static DiscUtils.Raw.Disk OpenPhysicalDiskAsDiscUtilsDisk(this DiskDevice diskDevice, Ownership ownsStream, bool allowDetection)
     {
         try
         {

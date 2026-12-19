@@ -1,0 +1,252 @@
+//
+//  Copyright (c) 2012-2026, Arsenal Consulting, Inc. (d/b/a Arsenal Recon) <http://www.ArsenalRecon.com>
+//  This source code and API are available under the terms of the Affero General Public
+//  License v3.
+//
+//  Please see LICENSE.txt for full license terms, including the availability of
+//  proprietary exceptions.
+//  Questions, comments, or requests for clarification: http://ArsenalRecon.com/contact/
+
+using System;
+using System.Threading;
+
+namespace Arsenal.ImageMounter;
+
+/// <summary>
+/// Coordinates a synchronous create request with its owner. Callbacks run on the
+/// mounting thread and must not wait for service exit, UI work or another mount.
+/// The caller owns rollback once the driver has assigned a device, including
+/// when cancellation or a readiness check subsequently fails.
+/// </summary>
+public abstract class DeviceAttachment
+{
+    /// <summary>
+    /// Enter a short operation scope before submission or a readiness change.
+    /// For an assigned device, verify it still belongs to this request.
+    /// </summary>
+    public abstract IDisposable Enter(bool assigned, CancellationToken cancellationToken);
+
+    /// <summary>Release any exclusive overlay reservation immediately before submission.</summary>
+    public virtual void BeforeSubmit() { }
+
+    /// <summary>
+    /// Record the successful create reply and normalized paths before leaving the submission scope.
+    /// The adapter has accepted the logical unit. Windows disk discovery may still be pending.
+    /// </summary>
+    public abstract void Assigned(DeviceProperties device);
+
+    internal DeviceFlags Submit(Func<DeviceProperties> create, ref uint number, CancellationToken token)
+        => Submit(before =>
+        {
+            before();
+            return create();
+        }, ref number, token);
+
+    internal DeviceFlags Submit(Func<Action, DeviceProperties> create, ref uint number, CancellationToken token)
+    {
+        DeviceProperties device;
+        using (Enter(false, token))
+        {
+            token.ThrowIfCancellationRequested();
+            device = create(BeforeSubmit);
+            number = device.DeviceNumber;
+            Assigned(device);
+        }
+
+        token.ThrowIfCancellationRequested();
+        return device.Flags;
+    }
+
+    internal static void Pause(TimeSpan delay, CancellationToken token)
+    {
+        if (!token.CanBeCanceled)
+        {
+            Thread.Sleep(delay);
+        }
+        else if (token.WaitHandle.WaitOne(delay))
+        {
+            token.ThrowIfCancellationRequested();
+        }
+    }
+}
+
+// Only serialize the native submission and ownership decisions for one adapter.
+// Keep opaque generation markers, never paths or service references, in the table.
+internal sealed class AdapterAssignments
+{
+    private readonly System.Collections.Generic.Dictionary<uint, object> current = new();
+
+    internal sealed class Assignment(AdapterAssignments owner, DeviceProperties reply, object generation)
+    {
+        internal DeviceProperties Reply => reply;
+
+        private DeviceProperties? verified;
+
+        private bool? Matches(Func<uint, DeviceProperties?> query)
+        {
+            if (!owner.current.TryGetValue(reply.DeviceNumber, out var latest) || !ReferenceEquals(latest, generation))
+            {
+                return false;
+            }
+
+            if (query(reply.DeviceNumber) is not { } actual)
+            {
+                owner.current.Remove(reply.DeviceNumber);
+                return false;
+            }
+
+            if (actual.DiskSize == 0)
+            {
+                return null;
+            }
+
+            if (actual.DeviceNumber != reply.DeviceNumber || actual.DiskSize < 0 || actual.BytesPerSector == 0)
+            {
+                throw new System.IO.IOException($"Incomplete identity for device {reply.DeviceNumber:X6}.");
+            }
+
+            if (!SameDevice(verified ?? reply, actual, verified is null))
+            {
+                owner.current.Remove(reply.DeviceNumber);
+                return false;
+            }
+
+            verified = actual;
+            return true;
+        }
+
+        internal void Verify(Func<uint, DeviceProperties?> query, Action? change = null,
+                             CancellationToken token = default, DeviceAttachment? attachment = null,
+                             Action<TimeSpan, CancellationToken>? pause = null)
+        {
+            if (!Decide(query, () =>
+            {
+                if (reply.Flags.HasFlag(DeviceFlags.ReadOnly) && !verified!.Flags.HasFlag(DeviceFlags.ReadOnly))
+                {
+                    throw new System.IO.IOException($"Device {reply.DeviceNumber:X6} is unexpectedly writable.");
+                }
+
+                change?.Invoke();
+            }, token, attachment, pause))
+            {
+                throw new System.IO.IOException($"Device {reply.DeviceNumber:X6} disappeared or was replaced during creation.");
+            }
+        }
+
+        internal bool IsCurrent(Func<uint, DeviceProperties?> query) => Decide(query, null);
+
+        // A null match means listed but not ready. Release both scopes before a new decision.
+        private bool Decide(Func<uint, DeviceProperties?> query, Action? change, CancellationToken token = default,
+                            DeviceAttachment? attachment = null, Action<TimeSpan, CancellationToken>? pause = null)
+        {
+            for (var attempt = 1; ; attempt++)
+            {
+                token.ThrowIfCancellationRequested();
+                using (attachment?.Enter(true, token))
+                {
+                    lock (owner.current)
+                    {
+                        if (Matches(query) is bool matches)
+                        {
+                            if (matches)
+                            {
+                                token.ThrowIfCancellationRequested();
+                                change?.Invoke();
+                            }
+
+                            return matches;
+                        }
+                    }
+                }
+
+                if (attempt == 4)
+                {
+                    throw new System.IO.IOException($"Incomplete adapter response for device {reply.DeviceNumber:X6} after {attempt} queries.");
+                }
+
+                (pause ?? DeviceAttachment.Pause)(TimeSpan.FromMilliseconds(50), token);
+            }
+        }
+
+        internal void Rollback(Func<uint, DeviceProperties?> query, Action<uint> remove)
+        {
+            Exception? failure = null;
+            Decide(query, () =>
+            {
+                try
+                {
+                    remove(reply.DeviceNumber);
+                    owner.current.Remove(reply.DeviceNumber);
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
+            });
+
+            if (failure is null)
+            {
+                return;
+            }
+
+            // Revalidate the generation independently. Never repeat the failed removal.
+            bool remains;
+            try
+            {
+                remains = IsCurrent(query);
+            }
+            catch (Exception verification)
+            {
+                throw new AggregateException(failure, verification);
+            }
+
+            if (remains)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+            }
+        }
+    }
+
+    internal Assignment Submit(Func<DeviceProperties> create, CancellationToken token, Action? before = null)
+    {
+        while (!Monitor.TryEnter(current, 50))
+        {
+            token.ThrowIfCancellationRequested();
+        }
+
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            before?.Invoke();
+            var reply = create();
+            var generation = new object();
+            current[reply.DeviceNumber] = generation;
+            return new(this, reply, generation);
+        }
+        finally
+        {
+            Monitor.Exit(current);
+        }
+    }
+
+    private static DeviceFlags StableFlags(DeviceFlags flags)
+    {
+        var backing = flags & (DeviceFlags.TypeFile | DeviceFlags.TypeVM);
+        var media = (flags & DeviceFlags.DeviceTypeCD) == DeviceFlags.DeviceTypeCD
+            ? DeviceFlags.DeviceTypeCD : DeviceFlags.DeviceTypeHD;
+        var mode = backing == DeviceFlags.TypeFile ? flags & DeviceFlags.FileTypeBuffered : default;
+        return backing | media | (flags & DeviceFlags.WriteOverlay)
+            | (mode == DeviceFlags.FileTypeBuffered ? default : mode);
+    }
+
+    internal static bool SameDevice(DeviceProperties expected, DeviceProperties actual, bool initial = false)
+        => expected.DeviceNumber == actual.DeviceNumber && expected.DiskSize == actual.DiskSize
+        && expected.BytesPerSector == actual.BytesPerSector && expected.ImageOffset == actual.ImageOffset
+        && (StableFlags(expected.Flags) == StableFlags(actual.Flags)
+            || initial && (expected.Flags & (DeviceFlags.TypeFile | DeviceFlags.TypeVM)) == DeviceFlags.TypeFile
+            && (expected.Flags & DeviceFlags.FileTypeBuffered) == DeviceFlags.FileTypeParallel
+            && (actual.Flags & DeviceFlags.FileTypeBuffered) == 0
+            && StableFlags(expected.Flags & ~DeviceFlags.FileTypeParallel) == StableFlags(actual.Flags))
+        && StringComparer.OrdinalIgnoreCase.Equals(expected.Filename ?? "", actual.Filename ?? "")
+        && StringComparer.OrdinalIgnoreCase.Equals(expected.WriteOverlayImageFile ?? "", actual.WriteOverlayImageFile ?? "");
+}

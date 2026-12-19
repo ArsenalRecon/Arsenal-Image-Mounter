@@ -18,6 +18,7 @@ using System.IO;
 using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 using static Arsenal.ImageMounter.Devio.IMDPROXY_CONSTANTS;
 
 namespace Arsenal.ImageMounter.Devio.Server.Services;
@@ -36,6 +37,7 @@ namespace Arsenal.ImageMounter.Devio.Server.Services;
 /// <param name="ownsProvider">Indicates whether DevioProvider object will be automatically closed when this
 /// instance is disposed.</param>
 /// <param name="bufferSize">Buffer size to use for shared memory I/O communication between driver and this service.</param>
+[Obsolete("Shared memory is retained for compatibility. Use DevioDrvService with deviodrv on Windows.")]
 public class DevioShmService(string objectName, IDevioProvider devioProvider, bool ownsProvider, long bufferSize) : DevioServiceBase(devioProvider, ownsProvider)
 {
     /// <summary>
@@ -55,7 +57,52 @@ public class DevioShmService(string objectName, IDevioProvider devioProvider, bo
     /// </summary>
     public int MaxTransferSize { get; private set; }
 
-    private Action? internalShutdownRequestAction;
+    private readonly object shutdown = new();
+    private volatile bool stopRequested;
+    private EventWaitHandle? pendingRequest;
+    private int disposingService;
+
+    protected override void OnStopServiceThread(EventArgs e)
+    {
+        EmergencyStopServiceThread();
+        base.OnStopServiceThread(e);
+    }
+
+    private bool StopUnattachedWorker()
+    {
+        if (HasDiskDevice || ServiceThread is null || ServiceThread == Thread.CurrentThread)
+        {
+            return false;
+        }
+
+        // The worker disposes the provider in its finally, after its last I/O.
+        OnStopServiceThread(EventArgs.Empty);
+        return true;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && StopUnattachedWorker())
+        {
+            WaitForExit(Timeout.InfiniteTimeSpan);
+        }
+        else if (!disposing || Interlocked.Exchange(ref disposingService, 1) == 0)
+        {
+            base.Dispose(disposing);
+        }
+    }
+
+    public override async ValueTask DisposeAsync()
+    {
+        if (StopUnattachedWorker())
+        {
+            await WaitForExitAsync(Timeout.InfiniteTimeSpan).ConfigureAwait(false);
+        }
+        else if (Interlocked.Exchange(ref disposingService, 1) == 0)
+        {
+            await base.DisposeAsync().ConfigureAwait(false);
+        }
+    }
 
     /// <summary>
     /// Buffer size that will be automatically selected on this platform when
@@ -181,12 +228,15 @@ public class DevioShmService(string objectName, IDevioProvider devioProvider, bo
 
             Trace.WriteLine($"Created shared memory object, {MaxTransferSize} bytes.");
 
-            Trace.WriteLine("Raising service ready event.");
-         
-            OnServiceReady(EventArgs.Empty);
+            if (!AnnounceReady(requestEvent))
+            {
+                return;
+            }
         }
         catch (Exception ex)
         {
+            ClearRequest();
+
             if (ex is UnauthorizedAccessException)
             {
                 Exception = new Exception($"This operation requires administrative privileges.", ex);
@@ -207,46 +257,22 @@ public class DevioShmService(string objectName, IDevioProvider devioProvider, bo
         {
             Trace.WriteLine("Waiting for client to connect.");
 
-            using (var stopServiceThreadEvent = new ManualResetEvent(initialState: false))
+            requestEvent.WaitOne();
+            if (stopRequested)
             {
-                var stopServiceThreadHandler = new EventHandler((sender, e) => stopServiceThreadEvent.Set());
-                StopServiceThread += stopServiceThreadHandler;
-                var waitEvents = new[] { requestEvent, stopServiceThreadEvent };
-                var eventIndex = WaitHandle.WaitAny(waitEvents);
-                StopServiceThread -= stopServiceThreadHandler;
-
-                Trace.WriteLine("Wait finished. Disposing file mapping object.");
-
-                mapping.Dispose();
-                mapping = null;
-
-                if (ReferenceEquals(waitEvents[eventIndex], stopServiceThreadEvent))
-                {
-                    Trace.WriteLine("Service thread exit request.");
-                    return;
-                }
+                return;
             }
 
+            mapping.Dispose();
+            mapping = null;
+
             Trace.WriteLine("Client connected, waiting for request.");
-
-            var requestShutdown = false;
-
-            internalShutdownRequestAction = () =>
-            {
-                try
-                {
-                    Trace.WriteLine("Emergency service thread shutdown requested, injecting close request...");
-                    requestShutdown = true;
-                    requestEvent.Set();
-                }
-                catch { }
-            };
 
             OnClientConnected(EventArgs.Empty);
 
             for (; ; )
             {
-                if (requestShutdown)
+                if (stopRequested)
                 {
                     Trace.WriteLine("Emergency shutdown. Closing connection.");
                     break;
@@ -298,6 +324,8 @@ public class DevioShmService(string objectName, IDevioProvider devioProvider, bo
         }
         finally
         {
+            ClearRequest();
+
             Trace.WriteLine("Client disconnected.");
             OnClientDisconnected(EventArgs.Empty);
             OnServiceShutdown(EventArgs.Empty);
@@ -442,6 +470,36 @@ public class DevioShmService(string objectName, IDevioProvider devioProvider, bo
     public override DeviceFlags ProxyModeFlags
         => DeviceFlags.TypeProxy | DeviceFlags.ProxyTypeSharedMemory;
 
+    internal bool AnnounceReady(EventWaitHandle request)
+    {
+        lock (shutdown)
+        {
+            if (stopRequested)
+            {
+                return false;
+            }
+
+            pendingRequest = request;
+        }
+
+        OnServiceReady(EventArgs.Empty);
+        return true;
+    }
+
+    internal void ClearRequest()
+    {
+        lock (shutdown)
+        {
+            pendingRequest = null;
+        }
+    }
+
     protected override void EmergencyStopServiceThread()
-        => internalShutdownRequestAction?.Invoke();
+    {
+        lock (shutdown)
+        {
+            stopRequested = true;
+            pendingRequest?.Set();
+        }
+    }
 }

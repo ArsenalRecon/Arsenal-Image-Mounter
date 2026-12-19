@@ -23,6 +23,18 @@ namespace Arsenal.ImageMounter;
 /// </summary>
 public sealed class DeviceProperties
 {
+    internal DeviceProperties(uint deviceNumber, long diskSize, uint sectorSize, long offset,
+                              DeviceFlags flags, string? filename, string? overlay)
+    {
+        DeviceNumber = deviceNumber;
+        DiskSize = diskSize;
+        BytesPerSector = sectorSize;
+        ImageOffset = offset;
+        Flags = flags;
+        Filename = filename;
+        WriteOverlayImageFile = overlay;
+    }
+
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public DeviceProperties(ScsiAdapter adapter, uint deviceNumber)
     {
