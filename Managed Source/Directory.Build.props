@@ -29,7 +29,7 @@
     <Product>Arsenal Image Mounter</Product>
     <Copyright>Copyright © Arsenal Recon, 2015 - 2026</Copyright>
     <Trademark />
-    <FileVersion>3.13.371.0</FileVersion>
+    <FileVersion>3.13.372.0</FileVersion>
     <ProductVersion>$(FileVersion)</ProductVersion>
     <AssemblyVersion>1.0.0.0</AssemblyVersion>
     <Authors>Arsenal Recon</Authors>
