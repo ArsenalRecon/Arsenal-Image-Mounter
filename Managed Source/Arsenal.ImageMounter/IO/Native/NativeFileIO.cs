@@ -3047,6 +3047,105 @@ Currently, the following application has files open on this volume:
             ? FileSize
             : (GetPartitionInformationEx(SafeFileHandle)?.PartitionLength);
 
+    // A false IOCTL_DISK_IS_WRITABLE reply can also mean "not ready". The
+    // display-oriented IsDiskWritable API deliberately groups those cases.
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    internal static RemovalState GetRemovalWriteState(SafeFileHandle device)
+        => UnsafeNativeMethods.DeviceIoControl(device, NativeConstants.IOCTL_DISK_IS_WRITABLE, 0, 0U, 0, 0U, out _, 0)
+        ? RemovalState.Writable : RemovalWriteError(Marshal.GetLastWin32Error());
+
+    internal static RemovalState RemovalWriteError(int error)
+        => error switch
+        {
+            NativeConstants.ERROR_WRITE_PROTECT => RemovalState.ReadOnly,
+            NativeConstants.FVE_E_LOCKED_VOLUME => RemovalState.Locked,
+            _ => throw new Win32Exception(error)
+        };
+
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    internal static RemovalState GetRemovalVolumeState(SafeFileHandle volume)
+    {
+        const uint ioctlVolumeIsOffline = 0x560010;
+        if (UnsafeNativeMethods.DeviceIoControl(volume, ioctlVolumeIsOffline, 0, 0U, 0, 0U, out _, 0))
+        {
+            return RemovalState.Offline;
+        }
+
+        // Online volumes reject IS_OFFLINE. Require positive evidence that
+        // the volume accepts I/O before treating a negative reply as online.
+        var state = GetRemovalWriteState(volume);
+        if (state != RemovalState.Writable)
+        {
+            return state;
+        }
+
+        const uint ioctlVolumeIsIoCapable = 0x560014;
+        Win32Try(UnsafeNativeMethods.DeviceIoControl(volume, ioctlVolumeIsIoCapable, 0, 0U, 0, 0U, out _, 0));
+
+        // Use the storage handle opened for attributes only. A data open can
+        // mount an inactive file system just to find out whether it is mounted.
+        FILE_FS_DEVICE_INFORMATION information = default;
+        var status = UnsafeNativeMethods.NtQueryVolumeInformationFile(volume, out var io,
+            out Unsafe.As<FILE_FS_DEVICE_INFORMATION, byte>(ref information), Unsafe.SizeOf<FILE_FS_DEVICE_INFORMATION>(),
+            FsInformationClass.FileFsDeviceInformation);
+        if (status < 0)
+        {
+            throw GetExceptionForNtStatus(status);
+        }
+
+        if (io.Information != Unsafe.SizeOf<FILE_FS_DEVICE_INFORMATION>() || information.DeviceType != DeviceType.Disk)
+        {
+            throw new InvalidDataException("Cannot determine the volume mount state.");
+        }
+
+        const int fileDeviceIsMounted = 0x20;
+        return (information.Characteristics & fileDeviceIsMounted) != 0 ? RemovalState.Writable : RemovalState.Unmounted;
+    }
+
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    internal static RemovalState GetRemovalFileSystemState(SafeFileHandle volume)
+    {
+        // FILE_FS_ATTRIBUTE_INFORMATION has three 32-bit fields followed by
+        // the counted file system name. A mounted RAW volume has no file system to flush.
+        Span<byte> buffer = stackalloc byte[524];
+        var status = UnsafeNativeMethods.NtQueryVolumeInformationFile(volume, out var io, out buffer[0], buffer.Length,
+            FsInformationClass.FileFsAttributeInformation);
+        const int statusUnrecognizedVolume = unchecked((int)0xc000014f);
+        if (status == statusUnrecognizedVolume)
+        {
+            return RemovalState.Raw;
+        }
+
+        if (status < 0)
+        {
+            throw GetExceptionForNtStatus(status);
+        }
+
+        if (io.Information < 12 || io.Information > buffer.Length)
+        {
+            throw new InvalidDataException("Incomplete file system attribute response.");
+        }
+
+        return ParseRemovalFileSystem(buffer[..(int)io.Information]);
+    }
+
+    internal static RemovalState ParseRemovalFileSystem(ReadOnlySpan<byte> buffer)
+    {
+        var length = buffer.Length < 12 ? 0 : MemoryMarshal.Read<int>(buffer[8..]);
+        if (length <= 0 || (length & 1) != 0 || length > buffer.Length - 12)
+        {
+            throw new InvalidDataException("Invalid file system name length.");
+        }
+
+        if (MemoryMarshal.Cast<byte, char>(buffer.Slice(12, length)).Equals("RAW".AsSpan(), StringComparison.OrdinalIgnoreCase))
+        {
+            return RemovalState.Raw;
+        }
+
+        const uint fileReadOnlyVolume = 0x80000;
+        return (MemoryMarshal.Read<uint>(buffer) & fileReadOnlyVolume) != 0 ? RemovalState.ReadOnly : RemovalState.Writable;
+    }
+
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public static bool IsDiskWritable(SafeFileHandle SafeFileHandle)
     {
@@ -3223,38 +3322,7 @@ Currently, the following application has files open on this volume:
     /// successful lock (no other open handles) is required before attempting to dismount filesystem.</param>
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public static bool DismountVolumeFilesystem(SafeFileHandle Device, bool Force)
-    {
-        var lock_result = false;
-
-        for (var i = 0; i <= 10; i++)
-        {
-            if (i > 0)
-            {
-                Trace.WriteLine("Error locking volume, retrying...");
-            }
-
-            UnsafeNativeMethods.FlushFileBuffers(Device);
-
-            Thread.Sleep(300);
-
-            lock_result = UnsafeNativeMethods.DeviceIoControl(Device, NativeConstants.FSCTL_LOCK_VOLUME, 0, 0U, 0, 0U, out _, default);
-
-            if (lock_result || Marshal.GetLastWin32Error() != NativeConstants.ERROR_ACCESS_DENIED)
-            {
-                break;
-            }
-        }
-
-        return (lock_result || Force)
-            && UnsafeNativeMethods.DeviceIoControl(Device,
-                                                   NativeConstants.FSCTL_DISMOUNT_VOLUME,
-                                                   0,
-                                                   0U,
-                                                   0,
-                                                   0U,
-                                                   out _,
-                                                   default);
-    }
+        => VolumeControls.DismountWithRetry(Device, Force, Thread.Sleep);
 
     /// <summary>
     /// Locks and dismounts filesystem on a volume. Upon successful return, further access to the device
@@ -3267,45 +3335,13 @@ Currently, the following application has files open on this volume:
     /// successful lock (no other open handles) is required before attempting to dismount filesystem.</param>
     /// <param name="cancellationToken"></param>
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
-    public static async Task<bool> DismountVolumeFilesystemAsync(SafeFileHandle Device, bool Force, CancellationToken cancellationToken)
-    {
-        var lock_result = false;
+    public static Task<bool> DismountVolumeFilesystemAsync(SafeFileHandle Device, bool Force, CancellationToken cancellationToken)
+        => VolumeControls.DismountWithRetryAsync(Device, Force, cancellationToken, Task.Delay);
 
-        for (var i = 0; i <= 10; i++)
-        {
-            if (i > 0)
-            {
-                Trace.WriteLine("Error locking volume, retrying...");
-            }
-
-            UnsafeNativeMethods.FlushFileBuffers(Device);
-
-            await Task.Delay(300, cancellationToken).ConfigureAwait(false);
-
-            lock_result = UnsafeNativeMethods.DeviceIoControl(Device,
-                                                              NativeConstants.FSCTL_LOCK_VOLUME,
-                                                              0,
-                                                              0U,
-                                                              0,
-                                                              0U,
-                                                              out _,
-                                                              default);
-            if (lock_result || Marshal.GetLastWin32Error() != NativeConstants.ERROR_ACCESS_DENIED)
-            {
-                break;
-            }
-        }
-
-        return (lock_result || Force)
-            && UnsafeNativeMethods.DeviceIoControl(Device,
-                                                   NativeConstants.FSCTL_DISMOUNT_VOLUME,
-                                                   0,
-                                                   0U,
-                                                   0,
-                                                   0U,
-                                                   out _,
-                                                   default);
-    }
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    internal static VolumeControl VolumeControls { get; } = new(UnsafeNativeMethods.FlushFileBuffers,
+        static (volume, code) => UnsafeNativeMethods.DeviceIoControl(volume, code, 0, 0U, 0, 0U, out _, default),
+        Marshal.GetLastWin32Error);
 
     /// <summary>
     /// Retrieves disk geometry.

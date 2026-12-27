@@ -671,8 +671,8 @@ public class ScsiAdapter : DeviceObject
     }
 
     /// <summary>
-    /// Removes an existing virtual disk from adapter by first taking the disk offline so that any
-    /// mounted file systems are safely dismounted.
+    /// Locks and dismounts writable file systems, takes their volumes offline and removes the virtual disk.
+    /// A busy volume prevents safe removal. Close open files before retrying.
     /// </summary>
     /// <param name="DeviceNumber">Device number to remove. Note that AutoDeviceNumber constant passed
     /// in this parameter causes all present virtual disks to be removed from this adapter.</param>
@@ -685,83 +685,74 @@ public class ScsiAdapter : DeviceObject
             return;
         }
 
-        PrepareRemoval(DeviceNumber, static () => true);
-        RemoveDevice(DeviceNumber);
+        new Removal(this).RemoveDeviceSafe(DeviceNumber);
     }
 
     internal void RemoveAssigned(AdapterAssignments.Assignment assignment, bool safe)
+        => new Removal(this).RemoveAssigned(assignment, safe);
+
+    private sealed class Removal(ScsiAdapter adapter) : DeviceRemoval
     {
-        if (safe && assignment.IsCurrent(QueryAssignment))
+        protected override DeviceProperties? Query(uint number) => adapter.QueryAssignment(number);
+
+        protected override void Remove(uint number) => adapter.RemoveDevice(number);
+
+        protected override AdapterAssignments Assignments => assignments.GetOrAdd(adapter.DeviceInstance, static _ => new());
+
+        private static RemovalDisk Identify(DiskDevice disk, uint number)
         {
-            PrepareRemoval(assignment.Reply.DeviceNumber, () => assignment.IsCurrent(QueryAssignment));
-        }
-
-        // The driver has no atomic cross-process compare-and-remove operation.
-        assignment.Rollback(QueryAssignment, RemoveDevice);
-    }
-
-    private void PrepareRemoval(uint DeviceNumber, Func<bool> current)
-    {
-        try
-        {
-            IEnumerable<string>? volumes = null;
-
-            using (var disk = OpenDevice(DeviceNumber, FileAccess.ReadWrite))
+            if (disk.ScsiAddress is not { } address || address.DWordDeviceNumber != number
+                || disk.StorageDeviceNumber is not { } storage || storage.DeviceType is not (DeviceType.Disk or DeviceType.CdRom))
             {
-                if (disk.IsDiskWritable)
-                {
-                    volumes = disk.EnumerateDiskVolumes()?.ToArray();
-                }
+                throw new IOException($"Cannot verify the storage identity of device {number:X6}.");
             }
 
-            if (volumes is not null)
+            var writable = storage.DeviceType == DeviceType.Disk
+                && NativeFileIO.GetRemovalWriteState(disk.SafeFileHandle) == RemovalState.Writable;
+            return new(address, storage.DeviceNumber, storage.DeviceType, disk.StorageStandardProperties?.SerialNumber, writable);
+        }
+
+        protected override RemovalDisk Inspect(uint number)
+        {
+            using var disk = adapter.OpenDevice(number, 0);
+            return Identify(disk, number);
+        }
+
+        protected override IReadOnlyDictionary<string, DiskExtent[]> Snapshot(RemovalDisk disk)
+        {
+            var number = disk.Address.DWordDeviceNumber;
+            using var current = adapter.OpenDevice(number, 0);
+            if (Identify(current, number) != disk)
             {
-                foreach (var volname in volumes.Select(v => v.TrimEnd('\\')))
-                {
-                    Trace.WriteLine($"Dismounting volume: {volname}");
-
-                    using var vol = NativeFileIO.OpenFileHandle(volname, FileAccess.ReadWrite, FileShare.ReadWrite, FileMode.Open, FileOptions.None);
-                    if (!current())
-                    {
-                        return;
-                    }
-
-                    if (NativeFileIO.IsDiskWritable(vol))
-                    {
-                        try
-                        {
-                            NativeFileIO.FlushBuffers(vol);
-                        }
-                        catch (Exception ex)
-                        {
-                            Trace.WriteLine($"Failed flushing buffers for volume {volname}: {ex.JoinMessages()}");
-                        }
-
-                        if (!current())
-                        {
-                            return;
-                        }
-
-                        NativeFileIO.SetVolumeOffline(vol, offline: true);
-                    }
-                }
+                throw new IOException($"Device {number:X6} changed before volume discovery.");
             }
+
+            return current.GetDiskVolumeSnapshot(default);
         }
-        catch (DriveNotFoundException)
-        {
-        }
-        catch (Win32Exception win32ex)
-        when (win32ex.NativeErrorCode == NativeConstants.ERROR_NO_SUCH_DEVICE)
-        {
-        }
+
+        protected override DiskExtent[] Extents(SafeFileHandle volume) => NativeFileIO.GetVerifiedVolumeExtents(volume);
+
+        protected override RemovalState State(SafeFileHandle volume, bool fileSystem)
+            => fileSystem ? NativeFileIO.GetRemovalFileSystemState(volume) : NativeFileIO.GetRemovalVolumeState(volume);
+
+        protected override void Lock(SafeFileHandle volume) => NativeFileIO.VolumeControls.Lock(volume);
+
+        protected override SafeFileHandle OpenVolume(string name, FileAccess access)
+            => NativeFileIO.OpenFileHandle(name, access, FileShare.ReadWrite, FileMode.Open, FileOptions.None);
+
+        protected override void Dismount(SafeFileHandle volume) => NativeFileIO.VolumeControls.Dismount(volume);
+
+        protected override void Flush(SafeFileHandle volume) => NativeFileIO.VolumeControls.Flush(volume);
+
+        protected override void SetOffline(SafeFileHandle volume, bool offline) => NativeFileIO.SetVolumeOffline(volume, offline);
     }
 
     /// <summary>
-    /// Removes all virtual disks on current adapter by first taking the disks offline so that any
-    /// mounted file systems are safely dismounted.
+    /// Attempts safe removal of every selected virtual disk independently.
     /// </summary>
+    /// <exception cref="AggregateException">One or more disks could not be removed safely.</exception>
     public void RemoveAllDevicesSafe()
-        => Parallel.ForEach(GetDeviceList(), RemoveDeviceSafe);
+        => new Removal(this).RemoveAllDevicesSafe(GetDeviceList());
 
     /// <summary>
     /// Removes an existing virtual disk from adapter.

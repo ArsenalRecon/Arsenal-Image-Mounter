@@ -77,11 +77,43 @@ internal sealed class AdapterAssignments
 {
     private readonly System.Collections.Generic.Dictionary<uint, object> current = new();
 
-    internal sealed class Assignment(AdapterAssignments owner, DeviceProperties reply, object generation)
+    // A caller removing by number did not necessarily receive the creation
+    // assignment. Share its generation if present, without superseding it.
+    internal Assignment? Capture(uint number, Func<uint, DeviceProperties?> query)
+    {
+        if (number >= ScsiAdapter.AutoDeviceNumber)
+        {
+            throw new ArgumentOutOfRangeException(nameof(number));
+        }
+
+        lock (current)
+        {
+            if (query(number) is not { } device)
+            {
+                current.Remove(number);
+                return null;
+            }
+
+            if (device.DeviceNumber != number || device.DiskSize <= 0 || device.BytesPerSector == 0)
+            {
+                throw new System.IO.IOException($"Incomplete identity for device {number:X6}.");
+            }
+
+            if (!current.TryGetValue(number, out var generation))
+            {
+                generation = new object();
+                current.Add(number, generation);
+            }
+
+            return new(this, device, generation, existing: true);
+        }
+    }
+
+    internal sealed class Assignment(AdapterAssignments owner, DeviceProperties reply, object generation, bool existing = false)
     {
         internal DeviceProperties Reply => reply;
 
-        private DeviceProperties? verified;
+        private DeviceProperties? verified = existing ? reply : null;
 
         private bool? Matches(Func<uint, DeviceProperties?> query)
         {
@@ -249,6 +281,22 @@ internal sealed class AdapterAssignments
             }
         }
 
+        private void CompleteRemoval(Action<uint> remove)
+        {
+            remove(reply.DeviceNumber);
+            owner.current.Remove(reply.DeviceNumber);
+        }
+
+        // Safe removal must see the original failure even if the device
+        // disappears. Its caller owns any volumes already taken offline.
+        internal void RemoveVerified(Func<uint, DeviceProperties?> query, Action<uint> remove)
+        {
+            if (!Decide(query, () => CompleteRemoval(remove)))
+            {
+                throw new System.IO.IOException($"Device {reply.DeviceNumber:X6} disappeared or was replaced during removal.");
+            }
+        }
+
         internal void Rollback(Func<uint, DeviceProperties?> query, Action<uint> remove)
         {
             Exception? failure = null;
@@ -256,8 +304,7 @@ internal sealed class AdapterAssignments
             {
                 try
                 {
-                    remove(reply.DeviceNumber);
-                    owner.current.Remove(reply.DeviceNumber);
+                    CompleteRemoval(remove);
                 }
                 catch (Exception ex)
                 {
