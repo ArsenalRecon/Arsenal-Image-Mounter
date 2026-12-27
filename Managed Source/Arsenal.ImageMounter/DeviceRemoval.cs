@@ -11,10 +11,96 @@ using Arsenal.ImageMounter.IO.Native;
 using Microsoft.Win32.SafeHandles;
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.IO;
 using System.Linq;
+using System.Threading;
 
 namespace Arsenal.ImageMounter;
+
+/// <summary>Identifies the operation that blocked preparation for safe removal.</summary>
+public enum DeviceRemovalRetryReason
+{
+    /// <summary>FSCTL_LOCK_VOLUME returned ERROR_ACCESS_DENIED.</summary>
+    VolumeLockDenied,
+
+    /// <summary>The adapter assignment still matched but Windows no longer listed its drive name.</summary>
+    DeviceNameUnavailable
+}
+
+/// <summary>
+/// A safe removal attempt stopped during volume preparation, before explicit dismount,
+/// offline or removal. All preparation handles have been released. The cause may persist.
+/// </summary>
+public sealed class DeviceRemovalPreparationException : IOException
+{
+    internal DeviceRemovalPreparationException(DeviceRemovalRetryReason reason, string volumeName, Exception error,
+                                               DeviceRemovalTarget target)
+        : base($"Cannot prepare volume {volumeName} for safe removal.", error)
+    {
+        Reason = reason;
+        VolumeName = volumeName;
+        Target = target;
+    }
+
+    /// <summary>Gets the failed operation and condition. The original error is in <see cref="Exception.InnerException"/>.</summary>
+    public DeviceRemovalRetryReason Reason { get; }
+
+    /// <summary>Gets the volume being prepared when the operation failed.</summary>
+    public string VolumeName { get; }
+
+    /// <summary>Gets the original selection for <see cref="ScsiAdapter.RetryDeviceRemoval"/>.</summary>
+    public DeviceRemovalTarget Target { get; }
+}
+
+/// <summary>
+/// Identifies the original disk and volumes for one subsequent removal attempt.
+/// This object holds no handles. Keep the backing service alive until removal completes.
+/// The assignment generation is process-local. The driver cannot atomically compare
+/// identity and remove a disk across processes.
+/// </summary>
+public sealed class DeviceRemovalTarget
+{
+    private readonly Dictionary<string, DiskExtent[]> volumes;
+    private int used;
+
+    internal DeviceRemovalTarget(AdapterAssignments.Assignment assignment, RemovalDisk disk,
+                                 IReadOnlyDictionary<string, DiskExtent[]> membership)
+    {
+        Assignment = assignment;
+        Disk = disk;
+        volumes = membership.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray(), StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Gets the adapter device number for comparison with the caller's selection.</summary>
+    public uint DeviceNumber => Assignment.Reply.DeviceNumber;
+
+    internal AdapterAssignments.Assignment Assignment { get; }
+    internal RemovalDisk Disk { get; }
+
+    internal void BeginAttempt(AdapterAssignments adapter)
+    {
+        if (!Assignment.BelongsTo(adapter))
+        {
+            throw new InvalidOperationException("The selected disk belongs to another adapter.");
+        }
+
+        // A failed remove command may already have reached the driver.
+        if (Interlocked.Exchange(ref used, 1) != 0)
+        {
+            throw new InvalidOperationException("This removal target has already been used.");
+        }
+    }
+
+    internal void VerifyVolumes(IReadOnlyDictionary<string, DiskExtent[]> current)
+    {
+        if (volumes.Count != current.Count
+            || volumes.Any(pair => !current.TryGetValue(pair.Key, out var extents) || !pair.Value.SequenceEqual(extents)))
+        {
+            throw new IOException($"Volume membership changed on device {DeviceNumber:X6}.");
+        }
+    }
+}
 
 internal enum RemovalState
 {
@@ -44,6 +130,37 @@ internal abstract class DeviceRemoval
     protected abstract void SetOffline(SafeFileHandle volume, bool offline);
     protected abstract void Remove(uint number);
 
+    // Only a completed search with no matching child means the drive name is missing.
+    // OpenDevice also wraps failed opens and queries in DriveNotFoundException.
+    private sealed class MissingDriveNameException(uint number)
+        : DriveNotFoundException($"No drive found for device number {number:X6}");
+
+    internal static string ResolveDevicePath(uint number, IEnumerable<uint> children,
+                                             Func<uint, (string Path, SCSI_ADDRESS Address)> identify)
+    {
+        Exception? failure = null;
+        foreach (var child in children)
+        {
+            try
+            {
+                var (path, address) = identify(child);
+                if (address.DWordDeviceNumber == number)
+                {
+                    return path;
+                }
+            }
+            catch (Exception ex) when (ex is Win32Exception or IOException or UnauthorizedAccessException)
+            {
+                // A departing sibling need not prevent a positive match on another child.
+                failure ??= ex;
+            }
+        }
+
+        throw failure is null
+            ? new MissingDriveNameException(number)
+            : new IOException($"Incomplete device lookup for device number {number:X6}.", failure);
+    }
+
     internal sealed class PreparedVolumes : IDisposable
     {
         internal List<(string Name, DiskExtent[] Extents, SafeFileHandle Handle)> Locked { get; } = [];
@@ -65,7 +182,32 @@ internal abstract class DeviceRemoval
         }
     }
 
-    internal PreparedVolumes AcquireVolumes(RemovalDisk disk, Action verify)
+    private Dictionary<string, DiskExtent[]> ReadVolumes(RemovalDisk disk)
+    {
+        var names = new Dictionary<string, DiskExtent[]>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in Snapshot(disk))
+        {
+            var name = entry.Key.TrimEnd('\\');
+            var extents = entry.Value;
+            if (extents.Length == 0 || extents.Any(e => e.DiskNumber != disk.Number || e.StartingOffset < 0
+                || e.ExtentLength <= 0 || e.StartingOffset > long.MaxValue - e.ExtentLength))
+            {
+                throw new IOException($"Cannot establish exclusive ownership of volume {name}.");
+            }
+
+            if (names.TryGetValue(name, out var previous) && !previous.SequenceEqual(extents))
+            {
+                throw new IOException($"Inconsistent extents for volume {name}.");
+            }
+
+            names[name] = extents;
+        }
+
+        return names;
+    }
+
+    internal PreparedVolumes AcquireVolumes(AdapterAssignments.Assignment assignment, RemovalDisk disk, Action verify,
+                                            DeviceRemovalTarget? retry = null)
     {
         var prepared = new PreparedVolumes();
         if (!disk.Writable)
@@ -75,28 +217,14 @@ internal abstract class DeviceRemoval
 
         try
         {
-            var names = new Dictionary<string, DiskExtent[]>(StringComparer.OrdinalIgnoreCase);
-            foreach (var entry in Snapshot(disk))
-            {
-                var name = entry.Key.TrimEnd('\\');
-                var extents = entry.Value;
-                if (extents.Length == 0 || extents.Any(e => e.DiskNumber != disk.Number || e.StartingOffset < 0
-                    || e.ExtentLength <= 0 || e.StartingOffset > long.MaxValue - e.ExtentLength))
-                {
-                    throw new IOException($"Cannot establish exclusive ownership of volume {name}.");
-                }
-
-                if (names.TryGetValue(name, out var previous) && !previous.SequenceEqual(extents))
-                {
-                    throw new IOException($"Inconsistent extents for volume {name}.");
-                }
-
-                names[name] = extents;
-            }
-
+            var names = ReadVolumes(disk);
+            retry?.VerifyVolumes(names);
             foreach (var entry in names)
             {
                 var name = entry.Key;
+                DeviceRemovalPreparationException Failure(DeviceRemovalRetryReason reason, Exception error)
+                    => new(reason, name, error, new(assignment, disk, names));
+
                 try
                 {
                     verify();
@@ -124,7 +252,15 @@ internal abstract class DeviceRemoval
                         Flush(handle);
                         verify();
                         VerifyVolume(handle, entry.Value);
-                        Lock(handle);
+                        try
+                        {
+                            Lock(handle);
+                        }
+                        catch (Win32Exception ex) when (ex.NativeErrorCode == NativeConstants.ERROR_ACCESS_DENIED)
+                        {
+                            throw Failure(DeviceRemovalRetryReason.VolumeLockDenied, ex);
+                        }
+
                         prepared.Locked.Add((name, entry.Value, handle));
                         handle = null;
                     }
@@ -133,7 +269,11 @@ internal abstract class DeviceRemoval
                         handle?.Dispose();
                     }
                 }
-                catch (Exception ex)
+                catch (MissingDriveNameException ex)
+                {
+                    throw Failure(DeviceRemovalRetryReason.DeviceNameUnavailable, ex);
+                }
+                catch (Exception ex) when (ex is not DeviceRemovalPreparationException)
                 {
                     throw new IOException($"Cannot prepare volume {name} for safe removal.", ex);
                 }
@@ -207,23 +347,50 @@ internal abstract class DeviceRemoval
         }
     }
 
-    private void RemoveSafely(AdapterAssignments.Assignment assignment, RemovalDisk disk)
+    private void VerifyDisk(AdapterAssignments.Assignment assignment, RemovalDisk disk)
+    {
+        var number = assignment.Reply.DeviceNumber;
+        if (!assignment.IsCurrent(Query) || Inspect(number) != disk)
+        {
+            throw new IOException($"Device {number:X6} disappeared or changed during removal.");
+        }
+    }
+
+    internal void RetryDeviceRemoval(DeviceRemovalTarget target, bool force)
+    {
+        if (target is null)
+        {
+            throw new ArgumentNullException(nameof(target));
+        }
+
+        target.BeginAttempt(Assignments);
+        if (!force)
+        {
+            RemoveSafely(target.Assignment, target.Disk, target);
+            return;
+        }
+
+        // Force skips locking and dismounting, but a decision made before the
+        // confirmation dialog cannot authorize removing a different disk.
+        VerifyDisk(target.Assignment, target.Disk);
+        target.VerifyVolumes(ReadVolumes(target.Disk));
+        VerifyDisk(target.Assignment, target.Disk);
+        target.Assignment.RemoveVerified(Query, Remove);
+    }
+
+    private void RemoveSafely(AdapterAssignments.Assignment assignment, RemovalDisk disk, DeviceRemovalTarget? retry = null)
     {
         var number = assignment.Reply.DeviceNumber;
         var ownershipConfirmed = false;
         void Verify()
         {
             ownershipConfirmed = false;
-            if (!assignment.IsCurrent(Query) || Inspect(number) != disk)
-            {
-                throw new IOException($"Device {number:X6} disappeared or changed during removal.");
-            }
-
+            VerifyDisk(assignment, disk);
             ownershipConfirmed = true;
         }
 
         Verify();
-        var prepared = AcquireVolumes(disk, Verify);
+        var prepared = AcquireVolumes(assignment, disk, Verify, retry);
         var offlineCount = 0;
         try
         {

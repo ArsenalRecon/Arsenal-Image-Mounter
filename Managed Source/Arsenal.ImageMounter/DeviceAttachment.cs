@@ -113,6 +113,8 @@ internal sealed class AdapterAssignments
     {
         internal DeviceProperties Reply => reply;
 
+        internal bool BelongsTo(AdapterAssignments adapter) => ReferenceEquals(owner, adapter);
+
         private DeviceProperties? verified = existing ? reply : null;
 
         private bool? Matches(Func<uint, DeviceProperties?> query)

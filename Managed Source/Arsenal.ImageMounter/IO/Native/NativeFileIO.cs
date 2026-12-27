@@ -3398,23 +3398,23 @@ Currently, the following application has files open on this volume:
     {
         try
         {
-            using var hDevice = NtCreateFile(NtDevicePath,
-                                             0,
-                                             0,
-                                             FileShare.ReadWrite,
-                                             NtCreateDisposition.Open,
-                                             NtCreateOptions.NonDirectoryFile,
-                                             0,
-                                             null,
-                                             out var argWasCreated);
-
-            return GetScsiAddress(hDevice);
+            return QueryScsiAddress(NtDevicePath, out _);
         }
         catch (Exception ex)
         {
             Trace.WriteLine($"Error getting SCSI address for device '{NtDevicePath}': {ex.JoinMessages()}");
             return default;
         }
+    }
+
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    private static SCSI_ADDRESS? QueryScsiAddress(string path, out int error)
+    {
+        using var device = NtCreateFile(path, 0, 0, FileShare.ReadWrite, NtCreateDisposition.Open,
+                                        NtCreateOptions.NonDirectoryFile, 0, null, out _);
+        var address = GetScsiAddress(device);
+        error = address.HasValue ? 0 : Marshal.GetLastWin32Error();
+        return address;
     }
 
     /// <summary>
@@ -5210,6 +5210,10 @@ Currently, the following application has files open on this volume:
 
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public static IEnumerable<uint> EnumerateChildDevices(uint devInst)
+        => EnumerateChildDevices(devInst, throwOnError: false);
+
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    internal static IEnumerable<uint> EnumerateChildDevices(uint devInst, bool throwOnError)
     {
         var rc = UnsafeNativeMethods.CM_Get_Child(out var child, devInst, 0U);
 
@@ -5222,6 +5226,12 @@ Currently, the following application has files open on this volume:
             yield return child;
 
             rc = UnsafeNativeMethods.CM_Get_Sibling(out child, child, 0U);
+        }
+
+        const uint CR_NO_SUCH_DEVNODE = 0x0D;
+        if (throwOnError && rc != CR_NO_SUCH_DEVNODE)
+        {
+            throw new IOException($"Cannot enumerate children of device {devInst}. CONFIGRET=0x{rc:X}.");
         }
     }
 
@@ -5239,6 +5249,23 @@ Currently, the following application has files open on this volume:
 
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public static string? GetPhysicalDeviceObjectNtPath(uint devInst)
+        => GetPhysicalDeviceObjectNtPath(devInst, out _);
+
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    internal static (string Path, SCSI_ADDRESS Address) QueryRemovalDevice(uint devInst)
+    {
+        var path = GetPhysicalDeviceObjectNtPath(devInst, out var status);
+        if (path is null || string.IsNullOrWhiteSpace(path))
+        {
+            throw new IOException($"Cannot resolve the physical device object for {devInst}. CONFIGRET=0x{status:X}.");
+        }
+
+        var address = QueryScsiAddress(path, out var error) ?? throw new Win32Exception(error);
+        return (path, address);
+    }
+
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    private static string? GetPhysicalDeviceObjectNtPath(uint devInst, out uint status)
     {
         var buffersize = 518;
         Span<byte> buffer = stackalloc byte[buffersize];
@@ -5250,6 +5277,7 @@ Currently, the following application has files open on this volume:
                                                                        buffersize,
                                                                        0);
 
+        status = rc;
         if (rc != 0)
         {
             Trace.WriteLine($"Error getting registry property for device {devInst}. Status=0x{rc:X}");

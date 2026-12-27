@@ -37,6 +37,7 @@ public sealed class RemovalTests
         internal AdapterAssignments Table { get; } = new();
         protected override AdapterAssignments Assignments => Table;
         internal Action<string>? OnOperation { get; set; }
+        internal Action? OnInspect { get; set; }
         internal Func<uint, DeviceProperties?>? Reply { get; set; }
         internal HashSet<string> Offline { get; } = [];
         private readonly Dictionary<string, SafeFileHandle> locks = [];
@@ -59,7 +60,10 @@ public sealed class RemovalTests
         }
 
         protected override RemovalDisk Inspect(uint number)
-            => number == Disk.DeviceNumber ? Identity : new(new(1, number), number, DeviceType.Disk, "other", false);
+        {
+            OnInspect?.Invoke();
+            return number == Disk.DeviceNumber ? Identity : new(new(1, number), number, DeviceType.Disk, "other", false);
+        }
 
         protected override IReadOnlyDictionary<string, DiskExtent[]> Snapshot(RemovalDisk disk)
         {
@@ -157,6 +161,32 @@ public sealed class RemovalTests
             }
         }
 
+        internal DeviceRemovalTarget BlockRemoval(DeviceRemovalTarget? retry = null)
+        {
+            OnOperation = action =>
+            {
+                if (action == "lock A")
+                {
+                    throw new Win32Exception(NativeConstants.ERROR_ACCESS_DENIED);
+                }
+            };
+            var error = Assert.Throws<DeviceRemovalPreparationException>(() =>
+            {
+                if (retry is null)
+                {
+                    RemoveDeviceSafe(Disk.DeviceNumber);
+                }
+                else
+                {
+                    RetryDeviceRemoval(retry, force: false);
+                }
+            });
+            AssertClosed();
+            OnOperation = null;
+            Calls.Clear();
+            return error.Target;
+        }
+
         internal void AddSecondVolume()
         {
             Volumes["B"] = Extent(2, 16384);
@@ -165,7 +195,8 @@ public sealed class RemovalTests
 
         internal void AssertClosed() => Assert.All(Handles.Keys, handle => Assert.True(handle.IsClosed));
 
-        internal PreparedVolumes Acquire() => AcquireVolumes(Identity, static () => { });
+        internal PreparedVolumes Acquire()
+            => AcquireVolumes(Table.Submit(() => Disk, default), Identity, static () => { });
     }
 
     [Theory]
@@ -176,12 +207,330 @@ public sealed class RemovalTests
         var devices = new Devices();
         devices.AddSecondVolume();
         devices.RemoveSafely(assigned);
+        AssertTwoVolumeRemoval(devices);
+    }
+
+    private static void AssertTwoVolumeRemoval(Devices devices)
+    {
         Assert.Equal([
             "snapshot", "probe A", "state A", "open A", "filesystem A", "flush A", "lock A",
             "probe B", "state B", "open B", "filesystem B", "flush B", "lock B",
             "dismount A", "dismount B", "offline A", "offline B", "remove 7"
         ], devices.Calls);
         devices.AssertClosed();
+    }
+
+    [Theory]
+    [InlineData(false, DeviceRemovalRetryReason.VolumeLockDenied)]
+    [InlineData(true, DeviceRemovalRetryReason.VolumeLockDenied)]
+    [InlineData(false, DeviceRemovalRetryReason.DeviceNameUnavailable)]
+    [InlineData(true, DeviceRemovalRetryReason.DeviceNameUnavailable)]
+    public void PreparationFailureReleasesHandlesAndAllowsFreshSafeRetry(bool assigned, DeviceRemovalRetryReason reason)
+    {
+        var devices = new Devices();
+        devices.AddSecondVolume();
+        var denied = new Win32Exception(NativeConstants.ERROR_ACCESS_DENIED, "localized message");
+        devices.OnOperation = action =>
+        {
+            if (reason == DeviceRemovalRetryReason.DeviceNameUnavailable && action == "flush B")
+            {
+                devices.OnInspect = MissingName;
+            }
+            else if (action == "lock B")
+            {
+                throw denied;
+            }
+        };
+
+        var error = Assert.Throws<DeviceRemovalPreparationException>(() => devices.RemoveSafely(assigned));
+        Assert.Equal(reason, error.Reason);
+        Assert.Equal("B", error.VolumeName);
+        if (reason == DeviceRemovalRetryReason.VolumeLockDenied)
+        {
+            Assert.Same(denied, error.InnerException);
+            Assert.Equal("lock B", devices.Calls.Last());
+        }
+        else
+        {
+            _ = Assert.IsAssignableFrom<DriveNotFoundException>(error.InnerException);
+            Assert.Equal("flush B", devices.Calls.Last());
+        }
+
+        Assert.Single(devices.Calls, operation => operation == "lock A");
+        Assert.Equal(4, devices.Handles.Count);
+        devices.AssertClosed();
+
+        Assert.Equal(7u, error.Target.DeviceNumber);
+        devices.OnOperation = null;
+        devices.OnInspect = null;
+        devices.Calls.Clear();
+        devices.RetryDeviceRemoval(error.Target, force: false);
+        Assert.Equal(8, devices.Handles.Count);
+        AssertTwoVolumeRemoval(devices);
+    }
+
+    [Theory]
+    [InlineData(false, "gone")]
+    [InlineData(true, "gone")]
+    [InlineData(false, "generation")]
+    [InlineData(true, "generation")]
+    [InlineData(false, "serial")]
+    [InlineData(true, "serial")]
+    [InlineData(false, "port")]
+    [InlineData(true, "storage")]
+    [InlineData(false, "unknown")]
+    [InlineData(true, "unknown")]
+    public void RetryRejectsChangedOrUnverifiedDiskBeforeOpeningVolumes(bool force, string change)
+    {
+        var devices = new Devices();
+        var target = devices.BlockRemoval();
+        switch (change)
+        {
+            case "gone":
+                devices.Reply = _ => null;
+                break;
+            case "generation":
+                _ = devices.Table.Submit(() => devices.Disk, default);
+                break;
+            case "serial":
+                devices.Identity = devices.Identity with { Serial = "replacement" };
+                break;
+            case "port":
+                devices.Identity = devices.Identity with { Address = new(3, 7) };
+                break;
+            case "storage":
+                devices.Identity = devices.Identity with { Number = 4 };
+                break;
+            case "unknown":
+                devices.Reply = number => new(number, devices.Disk.DiskSize, 0, 0, devices.Disk.Flags, null, null);
+                break;
+        }
+
+        Assert.Throws<IOException>(() => devices.RetryDeviceRemoval(target, force));
+        Assert.Empty(devices.Calls);
+        devices.AssertClosed();
+    }
+
+    [Theory]
+    [InlineData(false, "added")]
+    [InlineData(true, "added")]
+    [InlineData(false, "missing")]
+    [InlineData(true, "missing")]
+    [InlineData(false, "moved")]
+    [InlineData(true, "moved")]
+    [InlineData(false, "incomplete")]
+    [InlineData(true, "incomplete")]
+    public void RetryChecksTheEntireOriginalVolumeSetBeforeMutating(bool force, string change)
+    {
+        var devices = new Devices();
+        devices.AddSecondVolume();
+        var target = devices.BlockRemoval();
+        switch (change)
+        {
+            case "added":
+                devices.Volumes["C"] = Extent(2, 28672);
+                break;
+            case "missing":
+                _ = devices.Volumes.Remove("B");
+                break;
+            case "moved":
+                devices.Volumes["B"][0] = Extent(2, 28672)[0];
+                break;
+            case "incomplete":
+                devices.Failure = "snapshot";
+                break;
+        }
+
+        Assert.Throws<IOException>(() => devices.RetryDeviceRemoval(target, force));
+        Assert.Equal(["snapshot"], devices.Calls);
+        devices.AssertClosed();
+    }
+
+    [Fact]
+    public void RetryRejectsAnotherAdapterAndCannotResubmitAFailedRemoval()
+    {
+        var devices = new Devices();
+        var target = devices.BlockRemoval();
+        var other = new Devices();
+        Assert.Throws<InvalidOperationException>(() => other.RetryDeviceRemoval(target, force: true));
+        Assert.Empty(other.Calls);
+
+        devices.Failure = "remove 7";
+        Assert.Throws<IOException>(() => devices.RetryDeviceRemoval(target, force: false));
+        Assert.Throws<InvalidOperationException>(() => devices.RetryDeviceRemoval(target, force: true));
+        Assert.Single(devices.Calls, action => action == "remove 7");
+        Assert.Empty(devices.Offline);
+        devices.AssertClosed();
+    }
+
+    [Fact]
+    public void RepeatedDenialYieldsAFreshTargetForConfirmedForceOnlyOnTheOriginal()
+    {
+        var devices = new Devices();
+        var target = devices.BlockRemoval();
+        var next = devices.BlockRemoval(target);
+        Assert.NotSame(target, next);
+        Assert.Throws<InvalidOperationException>(() => devices.RetryDeviceRemoval(target, force: true));
+        devices.RetryDeviceRemoval(next, force: true);
+        Assert.Equal(["snapshot", "remove 7"], devices.Calls);
+        Assert.Throws<InvalidOperationException>(() => devices.RetryDeviceRemoval(next, force: true));
+        devices.AssertClosed();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReplacementDuringFreshDiscoveryCannotReachRemoval(bool force)
+    {
+        var devices = new Devices();
+        var target = devices.BlockRemoval();
+        devices.OnOperation = action =>
+        {
+            if (action == "snapshot")
+            {
+                _ = devices.Table.Submit(() => devices.Disk, default);
+            }
+        };
+
+        Assert.Throws<IOException>(() => devices.RetryDeviceRemoval(target, force));
+        Assert.Equal(["snapshot"], devices.Calls);
+        devices.AssertClosed();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RetryChecksGenerationAfterTheFinalDiskInspection(bool force)
+    {
+        var devices = new Devices();
+        var target = devices.BlockRemoval();
+        devices.OnOperation = action =>
+        {
+            if (action == (force ? "snapshot" : "offline A"))
+            {
+                devices.OnInspect = () => _ = devices.Table.Submit(() => devices.Disk, default);
+            }
+        };
+
+        if (force)
+        {
+            Assert.Throws<IOException>(() => devices.RetryDeviceRemoval(target, force: true));
+        }
+        else
+        {
+            // The old disk was taken offline. Never try to bring its successor online.
+            Assert.Throws<AggregateException>(() => devices.RetryDeviceRemoval(target, force: false));
+            Assert.Equal("A", Assert.Single(devices.Offline));
+        }
+
+        Assert.DoesNotContain("remove 7", devices.Calls);
+        Assert.DoesNotContain("online A", devices.Calls);
+        devices.AssertClosed();
+    }
+
+    private static void MissingName()
+        => _ = DeviceRemoval.ResolveDevicePath(7, [1u], _ => ("other", new SCSI_ADDRESS(1, 8)));
+
+    [Fact]
+    public void FailedChildQueryIsDistinctFromMissingNameAndDoesNotHideAnotherDisk()
+    {
+        var denied = new Win32Exception(NativeConstants.ERROR_ACCESS_DENIED);
+        (string, SCSI_ADDRESS) Identify(uint child)
+            => child == 1 ? throw denied : ("original", new SCSI_ADDRESS(1, 7));
+
+        Assert.Equal("original", DeviceRemoval.ResolveDevicePath(7, [1u, 2u], Identify));
+        var error = Assert.Throws<IOException>(() => DeviceRemoval.ResolveDevicePath(7, [1u], Identify));
+        Assert.Same(denied, error.InnerException);
+        _ = Assert.ThrowsAny<DriveNotFoundException>(MissingName);
+    }
+
+    [Theory]
+    [InlineData("probe A")]
+    [InlineData("open A")]
+    [InlineData("flush A")]
+    [InlineData("dismount A")]
+    [InlineData("offline A")]
+    [InlineData("remove 7")]
+    public void AccessDeniedOutsideLockIsNotRetryable(string operation)
+    {
+        var devices = new Devices();
+        var denied = new Win32Exception(NativeConstants.ERROR_ACCESS_DENIED, "FSCTL_LOCK_VOLUME");
+        devices.OnOperation = action =>
+        {
+            if (action == operation)
+            {
+                throw denied;
+            }
+        };
+
+        var failure = Record.Exception(() => devices.RemoveDeviceSafe(7));
+        Assert.NotNull(failure);
+        Assert.IsNotType<DeviceRemovalPreparationException>(failure);
+        Assert.Same(denied, failure.GetBaseException());
+        devices.AssertClosed();
+    }
+
+    [Fact]
+    public void InitialLookupAndMissingNameAfterPreparationAreNotRetryable()
+    {
+        var devices = new Devices { OnInspect = MissingName };
+        _ = Assert.ThrowsAny<DriveNotFoundException>(() => devices.RemoveDeviceSafe(7));
+        Assert.Empty(devices.Calls);
+
+        devices.OnInspect = null;
+        devices.OnOperation = action =>
+        {
+            if (action == "lock A")
+            {
+                devices.OnInspect = MissingName;
+            }
+        };
+        _ = Assert.ThrowsAny<DriveNotFoundException>(() => devices.RemoveDeviceSafe(7));
+        Assert.Equal("lock A", devices.Calls.Last());
+        devices.AssertClosed();
+    }
+
+    [Fact]
+    public void FailedDiskOpenOrAssignmentQueryDuringPreparationDoesNotReportMissingName()
+    {
+        var devices = new Devices();
+        var error = new DriveNotFoundException("No drive found for device number 000007");
+        devices.OnOperation = action =>
+        {
+            if (action == "flush A")
+            {
+                devices.OnInspect = () => throw error;
+            }
+        };
+        Assert.Same(error, Assert.Throws<IOException>(() => devices.RemoveDeviceSafe(7)).InnerException);
+        devices.OnInspect = null;
+        devices.OnOperation = action =>
+        {
+            if (action == "flush A")
+            {
+                devices.Reply = _ => throw error;
+            }
+        };
+        Assert.Same(error, Assert.Throws<IOException>(() => devices.RemoveDeviceSafe(7)).InnerException);
+        devices.AssertClosed();
+    }
+
+    [Fact]
+    public void CancellationAndOtherLockErrorsDoNotQualify()
+    {
+        foreach (var error in new Exception[] { new OperationCanceledException(), new Win32Exception(NativeConstants.ERROR_NOT_READY) })
+        {
+            var devices = new Devices();
+            devices.OnOperation = action =>
+            {
+                if (action == "lock A")
+                {
+                    throw error;
+                }
+            };
+            Assert.Same(error, Assert.Throws<IOException>(() => devices.RemoveDeviceSafe(7)).InnerException);
+            devices.AssertClosed();
+        }
     }
 
     [Theory]

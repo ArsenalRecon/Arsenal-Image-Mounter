@@ -676,6 +676,8 @@ public class ScsiAdapter : DeviceObject
     /// </summary>
     /// <param name="DeviceNumber">Device number to remove. Note that AutoDeviceNumber constant passed
     /// in this parameter causes all present virtual disks to be removed from this adapter.</param>
+    /// <exception cref="DeviceRemovalPreparationException">A single disk could not be locked or its
+    /// drive name became unavailable during preparation. The caller retains responsibility for the disk.</exception>
     public void RemoveDeviceSafe(uint DeviceNumber)
     {
         if (DeviceNumber == AutoDeviceNumber)
@@ -687,6 +689,20 @@ public class ScsiAdapter : DeviceObject
 
         new Removal(this).RemoveDeviceSafe(DeviceNumber);
     }
+
+    /// <summary>
+    /// Makes one fresh attempt on the original assignment, disk and volumes after a preparation failure.
+    /// The caller controls retry timing and must retain ownership of the selection and its backing service.
+    /// The existing adapter readiness checks still apply.
+    /// </summary>
+    /// <param name="target">The single-use target from <see cref="DeviceRemovalPreparationException.Target"/>.</param>
+    /// <param name="force">Only after explicit confirmation, skip safe volume preparation. Identity checks still apply.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="target"/> is null.</exception>
+    /// <exception cref="InvalidOperationException">The target belongs to another adapter or was already used.</exception>
+    /// <exception cref="IOException">Identity or volume membership could not be verified, or removal failed.</exception>
+    /// <exception cref="DeviceRemovalPreparationException">Preparation failed again. Only the new target can be used.</exception>
+    public void RetryDeviceRemoval(DeviceRemovalTarget target, bool force = false)
+        => new Removal(this).RetryDeviceRemoval(target, force);
 
     internal void RemoveAssigned(AdapterAssignments.Assignment assignment, bool safe)
         => new Removal(this).RemoveAssigned(assignment, safe);
@@ -714,7 +730,10 @@ public class ScsiAdapter : DeviceObject
 
         protected override RemovalDisk Inspect(uint number)
         {
-            using var disk = adapter.OpenDevice(number, 0);
+            var path = ResolveDevicePath(number, NativeFileIO.EnumerateChildDevices(adapter.DeviceInstance, throwOnError: true),
+                                         NativeFileIO.QueryRemovalDevice);
+            var name = NativeFileIO.GetPhysicalDriveNameForNtDevice(path);
+            using var disk = new DiskDevice($@"\\?\{name}", 0);
             return Identify(disk, number);
         }
 
