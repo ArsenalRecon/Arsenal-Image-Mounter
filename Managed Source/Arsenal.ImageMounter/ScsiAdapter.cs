@@ -499,7 +499,7 @@ public class ScsiAdapter : DeviceObject
             var registered = false;
             var assigned = assignment ?? throw new IOException("Device assignment missing.");
             var number = assigned.Reply.DeviceNumber;
-            assigned.Verify(QueryAssignment, token: token);
+            assigned.VerifyInitial(QueryAssignment, token);
 
             DiskDevice DiskDevice;
 

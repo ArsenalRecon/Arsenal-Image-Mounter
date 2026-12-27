@@ -8,6 +8,7 @@
 //  Questions, comments, or requests for clarification: http://ArsenalRecon.com/contact/
 
 using System;
+using System.Diagnostics;
 using System.Threading;
 
 namespace Arsenal.ImageMounter;
@@ -115,21 +116,101 @@ internal sealed class AdapterAssignments
             return true;
         }
 
+        private void VerifyReadOnly()
+        {
+            if (reply.Flags.HasFlag(DeviceFlags.ReadOnly) && !verified!.Flags.HasFlag(DeviceFlags.ReadOnly))
+            {
+                throw new System.IO.IOException($"Device {reply.DeviceNumber:X6} is unexpectedly writable.");
+            }
+        }
+
+        private System.IO.IOException MissingDevice()
+            => new($"Device {reply.DeviceNumber:X6} disappeared or was replaced during creation.");
+
+        private System.IO.IOException IncompleteResponse(int attempts)
+            => new($"Incomplete adapter response for device {reply.DeviceNumber:X6} after {attempts} queries.");
+
+        // Windows may still be retiring the previous disk at this address. Only the first
+        // identity check may wait for discovery. Mutations and rollback keep their short checks.
+        internal void VerifyInitial(Func<uint, DeviceProperties?> query, CancellationToken token,
+                                    Action<TimeSpan, CancellationToken>? pause = null, Func<TimeSpan>? elapsed = null)
+        {
+            var timer = elapsed is null ? Stopwatch.StartNew() : null;
+            TimeSpan Remaining() => TimeSpan.FromSeconds(10) - (elapsed?.Invoke() ?? timer!.Elapsed);
+
+            var attempts = 0;
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                var remaining = Remaining();
+                if (remaining < TimeSpan.Zero)
+                {
+                    break;
+                }
+
+                // Another submission may hold the adapter lock while calling the driver.
+                if (!Monitor.TryEnter(owner.current, (int)Math.Min(50, remaining.TotalMilliseconds)))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (Remaining() < TimeSpan.Zero)
+                    {
+                        break;
+                    }
+
+                    attempts++;
+                    var match = Matches(query);
+                    token.ThrowIfCancellationRequested();
+                    if (match is false)
+                    {
+                        throw MissingDevice();
+                    }
+
+                    if (match is true)
+                    {
+                        VerifyReadOnly();
+                        return;
+                    }
+                }
+                finally
+                {
+                    Monitor.Exit(owner.current);
+                }
+
+                remaining = Remaining();
+                if (remaining < TimeSpan.FromMilliseconds(1))
+                {
+                    break;
+                }
+
+                var delay = TimeSpan.FromMilliseconds(attempts switch
+                {
+                    <= 3 => 50,
+                    4 => 100,
+                    5 => 200,
+                    _ => 250
+                });
+                (pause ?? DeviceAttachment.Pause)(delay > remaining ? remaining : delay, token);
+            }
+
+            throw IncompleteResponse(attempts);
+        }
+
         internal void Verify(Func<uint, DeviceProperties?> query, Action? change = null,
                              CancellationToken token = default, DeviceAttachment? attachment = null,
                              Action<TimeSpan, CancellationToken>? pause = null)
         {
             if (!Decide(query, () =>
             {
-                if (reply.Flags.HasFlag(DeviceFlags.ReadOnly) && !verified!.Flags.HasFlag(DeviceFlags.ReadOnly))
-                {
-                    throw new System.IO.IOException($"Device {reply.DeviceNumber:X6} is unexpectedly writable.");
-                }
-
+                VerifyReadOnly();
                 change?.Invoke();
             }, token, attachment, pause))
             {
-                throw new System.IO.IOException($"Device {reply.DeviceNumber:X6} disappeared or was replaced during creation.");
+                throw MissingDevice();
             }
         }
 
@@ -161,7 +242,7 @@ internal sealed class AdapterAssignments
 
                 if (attempt == 4)
                 {
-                    throw new System.IO.IOException($"Incomplete adapter response for device {reply.DeviceNumber:X6} after {attempt} queries.");
+                    throw IncompleteResponse(attempt);
                 }
 
                 (pause ?? DeviceAttachment.Pause)(TimeSpan.FromMilliseconds(50), token);

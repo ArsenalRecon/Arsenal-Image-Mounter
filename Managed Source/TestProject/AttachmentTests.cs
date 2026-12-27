@@ -11,6 +11,7 @@ using Arsenal.ImageMounter.Devio.Server.GenericProviders;
 using Arsenal.ImageMounter.Devio.Server.Services;
 using Arsenal.ImageMounter.IO.Native;
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -322,6 +323,82 @@ public sealed class AttachmentTests
         Assert.Equal("ab", filters);
     }
 
+    private sealed class Discovery(int readyAt, bool listed = true)
+    {
+        public DeviceProperties Disk { get; } = new(7, 34 << 20, 4096, 0,
+            DeviceFlags.TypeProxy | DeviceFlags.ReadOnly | DeviceFlags.WriteOverlay, "endpoint", "disk.diff");
+
+        public AdapterAssignments Table { get; } = new();
+        public int Submissions { get; private set; }
+        public TimeSpan Elapsed { get; private set; }
+        public List<TimeSpan> Delays { get; } = [];
+        public List<(TimeSpan Time, long Size, bool Listed)> Probes { get; } = [];
+
+        public AdapterAssignments.Assignment Submit() => Table.Submit(() =>
+        {
+            Submissions++;
+            return Disk;
+        }, default);
+
+        public DeviceProperties? Query(uint number)
+        {
+            Assert.Equal(Disk.DeviceNumber, number);
+            var result = listed && Elapsed >= TimeSpan.FromMilliseconds(readyAt)
+                ? Disk : new DeviceProperties(number, 0, 0, 0, default, null, null);
+            Probes.Add((Elapsed, result.DiskSize, listed));
+            return listed ? result : null;
+        }
+
+        public void Pause(TimeSpan delay, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            Delays.Add(delay);
+            Elapsed += delay;
+        }
+    }
+
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(100, 100)]
+    [InlineData(4000, 4200)]
+    [InlineData(9999, 10000)]
+    public void InitialIdentityBeforeDiskOpen(int readyAt, int verifiedAt)
+    {
+        var discovery = new Discovery(readyAt);
+        var assigned = discovery.Submit();
+        assigned.VerifyInitial(discovery.Query, default, discovery.Pause, () => discovery.Elapsed);
+
+        Assert.Equal(1, discovery.Submissions);
+        Assert.Equal(TimeSpan.FromMilliseconds(verifiedAt), discovery.Elapsed);
+        Assert.Equal(discovery.Delays.Count + 1, discovery.Probes.Count);
+        Assert.Equal(TimeSpan.Zero, discovery.Probes[0].Time);
+        for (var i = 0; i < discovery.Delays.Count; i++)
+        {
+            var (time, size, listed) = discovery.Probes[i];
+            Assert.Equal(0L, size);
+            Assert.True(listed);
+            Assert.True(time < TimeSpan.FromMilliseconds(readyAt));
+            Assert.InRange(discovery.Delays[i], TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(250));
+            Assert.Equal(time + discovery.Delays[i], discovery.Probes[i + 1].Time);
+        }
+
+        Assert.Equal((discovery.Elapsed, discovery.Disk.DiskSize, true), discovery.Probes[^1]);
+    }
+
+    [Fact]
+    public void InitialIdentityStopsOnConfirmedAbsence()
+    {
+        var discovery = new Discovery(0, listed: false);
+        var assigned = discovery.Submit();
+        var error = Assert.Throws<IOException>(() =>
+            assigned.VerifyInitial(discovery.Query, default, discovery.Pause, () => discovery.Elapsed));
+
+        Assert.Contains("disappeared or was replaced", error.Message);
+        Assert.Equal((TimeSpan.Zero, 0L, false), Assert.Single(discovery.Probes));
+        Assert.Empty(discovery.Delays);
+        Assert.Equal(1, discovery.Submissions);
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
@@ -355,6 +432,333 @@ public sealed class AttachmentTests
         Assert.Equal(Math.Min(zeros, 3), pauses);
         Assert.Equal(pauses + 1, probes);
         Assert.Equal(zeros == 4 ? 0 : 1, changes);
+    }
+
+    [Fact]
+    public void DiscoveryTimeoutLeavesTheAssignmentAvailableForRollback()
+    {
+        var discovery = new Discovery(int.MaxValue);
+        var assigned = discovery.Submit();
+        var error = Assert.Throws<IOException>(() =>
+            assigned.VerifyInitial(discovery.Query, default, discovery.Pause, () => discovery.Elapsed));
+
+        Assert.Contains("after 45 queries", error.Message);
+        Assert.Equal(1, discovery.Submissions);
+        Assert.Equal(TimeSpan.FromSeconds(10), discovery.Elapsed);
+        Assert.Equal(45, discovery.Probes.Count);
+        Assert.Equal(44, discovery.Delays.Count);
+        Assert.Equal(TimeSpan.FromMilliseconds(50), discovery.Delays[^1]);
+        var removals = 0;
+        assigned.Rollback(_ => discovery.Disk, _ => removals++);
+        assigned.Rollback(_ => discovery.Disk, _ => removals++);
+        Assert.Equal(1, removals);
+    }
+
+    [Theory]
+    [InlineData(9990, 10)]
+    [InlineData(10001, 0)]
+    public void DiscoveryIncludesQueryTimeAndDoesNotProbeAfterOversleep(int queryTime, int expectedWait)
+    {
+        var discovery = new Discovery(int.MaxValue);
+        var assigned = discovery.Submit();
+        var elapsed = TimeSpan.Zero;
+        var scheduled = TimeSpan.Zero;
+        Assert.Throws<IOException>(() => assigned.VerifyInitial(number =>
+        {
+            elapsed += TimeSpan.FromMilliseconds(queryTime);
+            return discovery.Query(number);
+        }, default, (delay, _) =>
+        {
+            scheduled += delay;
+            elapsed += delay + TimeSpan.FromMilliseconds(1);
+        }, () => elapsed));
+
+        Assert.Single(discovery.Probes);
+        Assert.Equal(TimeSpan.FromMilliseconds(expectedWait), scheduled);
+    }
+
+    [Fact]
+    public void CancellationInterruptsEveryDiscoveryDelay()
+    {
+        for (var cancelAt = 1; cancelAt <= 44; cancelAt++)
+        {
+            using var source = new CancellationTokenSource();
+            var discovery = new Discovery(int.MaxValue);
+            var assigned = discovery.Submit();
+            Assert.Throws<OperationCanceledException>(() =>
+                assigned.VerifyInitial(discovery.Query, source.Token, (delay, token) =>
+                {
+                    Assert.Equal(source.Token, token);
+                    discovery.Pause(delay, token);
+                    if (discovery.Delays.Count == cancelAt)
+                    {
+                        source.Cancel();
+                    }
+                }, () => discovery.Elapsed));
+
+            Assert.Equal(cancelAt, discovery.Probes.Count);
+            Assert.Equal(1, discovery.Submissions);
+        }
+    }
+
+    [Fact]
+    public async Task DiscoveryReleasesTheAdapterAndRejectsAnIdenticalSuccessor()
+    {
+        var discovery = new Discovery(4000);
+        var first = discovery.Submit();
+        using var waiting = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        var worker = Task.Run(() => Assert.Throws<IOException>(() =>
+            first.VerifyInitial(discovery.Query, default, (delay, token) =>
+            {
+                discovery.Pause(delay, token);
+                waiting.Set();
+                Assert.True(resume.Wait(TimeSpan.FromSeconds(5)));
+            }, () => discovery.Elapsed)));
+        try
+        {
+            Assert.True(waiting.Wait(TimeSpan.FromSeconds(5)));
+            var next = discovery.Submit();
+            Assert.True(next.IsCurrent(_ => discovery.Disk));
+        }
+        finally
+        {
+            resume.Set();
+            await worker;
+        }
+
+        Assert.Single(discovery.Probes);
+        first.Rollback(_ => discovery.Disk, _ => throw new InvalidOperationException());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DiscoveryCanStopWhileAnotherSubmitHoldsTheAdapter(bool cancel)
+    {
+        var discovery = new Discovery(0);
+        var first = discovery.Submit();
+        using var source = new CancellationTokenSource();
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var other = Task.Run(() => discovery.Table.Submit(() =>
+        {
+            entered.Set();
+            Assert.True(release.Wait(TimeSpan.FromSeconds(5)));
+            return discovery.Disk;
+        }, default));
+        try
+        {
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            var checks = 0;
+            var error = Record.Exception(() => first.VerifyInitial(discovery.Query, source.Token, elapsed: () =>
+            {
+                if (++checks == 1)
+                {
+                    return TimeSpan.Zero;
+                }
+
+                if (cancel)
+                {
+                    source.Cancel();
+                }
+
+                return cancel ? TimeSpan.Zero : TimeSpan.FromSeconds(11);
+            }));
+
+            Assert.IsType(cancel ? typeof(OperationCanceledException) : typeof(IOException), error);
+            Assert.Empty(discovery.Probes);
+        }
+        finally
+        {
+            release.Set();
+            await other;
+        }
+    }
+
+    [Fact]
+    public void DiscoveryFailsImmediatelyOnInvalidEvidenceOrAccess()
+    {
+        var discovery = new Discovery(0);
+        var assigned = discovery.Submit();
+        var disk = discovery.Disk;
+        void Verify(Func<uint, DeviceProperties?> query)
+            => assigned.VerifyInitial(query, default, discovery.Pause, () => discovery.Elapsed);
+
+        var failure = new UnauthorizedAccessException();
+        Assert.Same(failure, Assert.Throws<UnauthorizedAccessException>(() => Verify(_ => throw failure)));
+        Assert.Throws<InvalidDataException>(() => Verify(number =>
+        {
+            _ = ScsiAdapter.ParseDeviceList([1, 0, 0, 0]);
+            return null;
+        }));
+        Assert.Throws<IOException>(() => Verify(number => new(number, disk.DiskSize, 0, 0, disk.Flags,
+                                                             disk.Filename, disk.WriteOverlayImageFile)));
+        var error = Assert.Throws<IOException>(() => Verify(number => new(number, disk.DiskSize,
+            disk.BytesPerSector, 0, disk.Flags & ~DeviceFlags.ReadOnly, disk.Filename, disk.WriteOverlayImageFile)));
+        Assert.Contains("unexpectedly writable", error.Message);
+        Assert.Empty(discovery.Delays);
+    }
+
+    // Model an existing attachment that independently retries listed zero-size replies
+    // before returning its scope. The public verifier must release that scope to wait.
+    private sealed class RetryingAttachment(int[] pendingByRound, Action<TimeSpan, CancellationToken> pause)
+        : DeviceAttachment, IDisposable
+    {
+        private int round;
+
+        public int Probes { get; private set; }
+        public bool Held { get; private set; }
+
+        public override IDisposable Enter(bool assigned, CancellationToken cancellationToken)
+        {
+            Assert.True(assigned);
+            Assert.False(Held);
+            var pending = pendingByRound[round++];
+            for (var attempt = 0; ; attempt++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                Probes++;
+                if (attempt == pending)
+                {
+                    Held = true;
+                    return this;
+                }
+
+                if (attempt == 3)
+                {
+                    throw new IOException("Attachment identity still pending.");
+                }
+
+                pause(TimeSpan.FromMilliseconds(50), cancellationToken);
+            }
+        }
+
+        public override void Assigned(DeviceProperties device) => throw new InvalidOperationException();
+
+        public void Dispose() => Held = false;
+    }
+
+    [Theory]
+    [InlineData(new[] { 0 }, 0, 1, 1, 0, 1)]
+    [InlineData(new[] { 3 }, 0, 4, 1, 3, 1)]
+    [InlineData(new[] { 0, 0, 0, 0 }, 3, 4, 4, 3, 1)]
+    [InlineData(new[] { 1, 0, 1 }, 2, 5, 3, 4, 1)]
+    [InlineData(new[] { 4 }, 0, 4, 0, 3, 0)]
+    [InlineData(new[] { 0, 0, 0, 0 }, 4, 4, 4, 3, 0)]
+    [InlineData(new[] { 3, 3, 3, 3 }, 3, 16, 4, 15, 1)]
+    [InlineData(new[] { 3, 3, 3, 3 }, 4, 16, 4, 15, 0)]
+    public void GuardedChangeCountsBothRetrySchedules(int[] innerPending, int outerPending,
+                                                       int innerProbes, int outerProbes, int waits, int mutations)
+    {
+        var discovery = new Discovery(int.MaxValue);
+        var assigned = discovery.Submit();
+        using var attachment = new RetryingAttachment(innerPending, discovery.Pause);
+        var queries = 0;
+        var changes = 0;
+        var error = Record.Exception(() => assigned.Verify(number =>
+        {
+            Assert.True(attachment.Held);
+            return ++queries <= outerPending ? discovery.Query(number) : discovery.Disk;
+        }, () =>
+        {
+            Assert.True(attachment.Held);
+            changes++;
+        }, attachment: attachment, pause: (delay, token) =>
+        {
+            Assert.False(attachment.Held);
+            discovery.Pause(delay, token);
+        }));
+
+        if (mutations == 0)
+        {
+            Assert.IsType<IOException>(error);
+        }
+        else
+        {
+            Assert.Null(error);
+        }
+
+        Assert.False(attachment.Held);
+        Assert.Equal(1, discovery.Submissions);
+        Assert.Equal(innerProbes, attachment.Probes);
+        Assert.Equal(outerProbes, queries);
+        Assert.Equal(waits, discovery.Delays.Count);
+        Assert.Equal(TimeSpan.FromMilliseconds(50 * waits), discovery.Elapsed);
+        Assert.Equal(mutations, changes);
+    }
+
+    [Fact]
+    public void GuardedChangeCanBeCanceledAtEveryNestedPause()
+    {
+        for (var cancelAt = 1; cancelAt <= 15; cancelAt++)
+        {
+            using var source = new CancellationTokenSource();
+            var discovery = new Discovery(int.MaxValue);
+            var assigned = discovery.Submit();
+            using var attachment = new RetryingAttachment([3, 3, 3, 3], Pause);
+            void Pause(TimeSpan delay, CancellationToken token)
+            {
+                discovery.Pause(delay, token);
+                if (discovery.Delays.Count == cancelAt)
+                {
+                    source.Cancel();
+                }
+            }
+
+            Assert.Throws<OperationCanceledException>(() => assigned.Verify(discovery.Query,
+                () => throw new InvalidOperationException(), source.Token, attachment, Pause));
+            Assert.False(attachment.Held);
+            Assert.Equal(cancelAt, discovery.Delays.Count);
+        }
+    }
+
+    [Fact]
+    public void DisappearanceAfterNestedRetriesPreventsChangeAndRemoval()
+    {
+        var discovery = new Discovery(int.MaxValue);
+        var assigned = discovery.Submit();
+        using var attachment = new RetryingAttachment([1, 1], discovery.Pause);
+        var calls = 0;
+        Assert.Throws<IOException>(() => assigned.Verify(number =>
+            ++calls == 1 ? discovery.Query(number) : null, () => throw new InvalidOperationException(),
+            attachment: attachment, pause: discovery.Pause));
+        Assert.False(attachment.Held);
+        Assert.Equal(2, calls);
+        assigned.Rollback(_ => discovery.Disk, _ => throw new InvalidOperationException());
+    }
+
+    [Fact]
+    public void FailedGuardedActionsAreNotRepeatedWhenIdentityIsPending()
+    {
+        var discovery = new Discovery(int.MaxValue);
+        var assigned = discovery.Submit();
+        using var attachment = new RetryingAttachment([1, 0], discovery.Pause);
+        var failure = new IOException("Registration failed.");
+        var changes = 0;
+        var probes = 0;
+        Assert.Same(failure, Assert.Throws<IOException>(() => assigned.Verify(number =>
+            ++probes == 1 ? discovery.Query(number) : discovery.Disk, () =>
+            {
+                changes++;
+                throw failure;
+            }, attachment: attachment, pause: discovery.Pause)));
+        Assert.False(attachment.Held);
+        Assert.Equal(1, changes);
+
+        // A failed remove gets a fresh identity check. A zero during that check
+        // must never cause the removal itself to be retried.
+        var removals = 0;
+        var removeFailure = new IOException("Removal failed.");
+        probes = 0;
+        Assert.Same(removeFailure, Assert.Throws<IOException>(() => assigned.Rollback(number =>
+            ++probes == 2 ? discovery.Query(number) : discovery.Disk, _ =>
+            {
+                removals++;
+                throw removeFailure;
+            })));
+        Assert.Equal(3, probes);
+        Assert.Equal(1, removals);
     }
 
     [Fact]
