@@ -728,19 +728,26 @@ public class ScsiAdapter : DeviceObject
             return new(address, storage.DeviceNumber, storage.DeviceType, disk.StorageStandardProperties?.SerialNumber, writable);
         }
 
-        protected override RemovalDisk Inspect(uint number)
+        // Use the strict child lookup for both opens. The general OpenDevice path
+        // can turn a failed sibling query into "no drive found" for this disk.
+        private DiskDevice OpenRemovalDisk(uint number)
         {
             var path = ResolveDevicePath(number, NativeFileIO.EnumerateChildDevices(adapter.DeviceInstance, throwOnError: true),
                                          NativeFileIO.QueryRemovalDevice);
             var name = NativeFileIO.GetPhysicalDriveNameForNtDevice(path);
-            using var disk = new DiskDevice($@"\\?\{name}", 0);
+            return new($@"\\?\{name}", 0);
+        }
+
+        protected override RemovalDisk Inspect(uint number)
+        {
+            using var disk = OpenRemovalDisk(number);
             return Identify(disk, number);
         }
 
         protected override IReadOnlyDictionary<string, DiskExtent[]> Snapshot(RemovalDisk disk)
         {
             var number = disk.Address.DWordDeviceNumber;
-            using var current = adapter.OpenDevice(number, 0);
+            using var current = OpenRemovalDisk(number);
             if (Identify(current, number) != disk)
             {
                 throw new IOException($"Device {number:X6} changed before volume discovery.");

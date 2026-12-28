@@ -12,6 +12,7 @@ using Microsoft.Win32.SafeHandles;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -95,7 +96,7 @@ public sealed class DeviceRemovalTarget
     internal void VerifyVolumes(IReadOnlyDictionary<string, DiskExtent[]> current)
     {
         if (volumes.Count != current.Count
-            || volumes.Any(pair => !current.TryGetValue(pair.Key, out var extents) || !pair.Value.SequenceEqual(extents)))
+            || !DeviceRemoval.ContainsVolumes(current, volumes))
         {
             throw new IOException($"Volume membership changed on device {DeviceNumber:X6}.");
         }
@@ -135,10 +136,12 @@ internal abstract class DeviceRemoval
     private sealed class MissingDriveNameException(uint number)
         : DriveNotFoundException($"No drive found for device number {number:X6}");
 
+    private sealed class ChildNotPresentException(string message, Win32Exception error) : IOException(message, error);
+
     internal static string ResolveDevicePath(uint number, IEnumerable<uint> children,
                                              Func<uint, (string Path, SCSI_ADDRESS Address)> identify)
     {
-        Exception? failure = null;
+        List<(uint Child, Exception Error)>? failures = null;
         foreach (var child in children)
         {
             try
@@ -152,13 +155,25 @@ internal abstract class DeviceRemoval
             catch (Exception ex) when (ex is Win32Exception or IOException or UnauthorizedAccessException)
             {
                 // A departing sibling need not prevent a positive match on another child.
-                failure ??= ex;
+                (failures ??= []).Add((child, ex));
             }
         }
 
-        throw failure is null
-            ? new MissingDriveNameException(number)
-            : new IOException($"Incomplete device lookup for device number {number:X6}.", failure);
+        if (failures is null)
+        {
+            throw new MissingDriveNameException(number);
+        }
+
+        if (failures is [(var failedChild, var error)])
+        {
+            var message = $"Cannot identify child {failedChild} during lookup of device {number:X6}.";
+            throw error is Win32Exception { NativeErrorCode: NativeConstants.ERROR_DEV_NOT_EXIST } missing
+                ? new ChildNotPresentException(message, missing)
+                : new IOException(message, error);
+        }
+
+        throw new IOException($"Incomplete device lookup for device number {number:X6}.",
+                              new AggregateException(failures.Select(failure => failure.Error)));
     }
 
     internal sealed class PreparedVolumes : IDisposable
@@ -182,10 +197,15 @@ internal abstract class DeviceRemoval
         }
     }
 
-    private Dictionary<string, DiskExtent[]> ReadVolumes(RemovalDisk disk)
+    internal static bool ContainsVolumes(IReadOnlyDictionary<string, DiskExtent[]> current,
+                                         IReadOnlyDictionary<string, DiskExtent[]> expected)
+        => expected.All(pair => current.TryGetValue(pair.Key, out var extents) && pair.Value.SequenceEqual(extents));
+
+    private static Dictionary<string, DiskExtent[]> ValidateVolumes(RemovalDisk disk,
+                                                                    IReadOnlyDictionary<string, DiskExtent[]> snapshot)
     {
         var names = new Dictionary<string, DiskExtent[]>(StringComparer.OrdinalIgnoreCase);
-        foreach (var entry in Snapshot(disk))
+        foreach (var entry in snapshot)
         {
             var name = entry.Key.TrimEnd('\\');
             var extents = entry.Value;
@@ -206,6 +226,40 @@ internal abstract class DeviceRemoval
         return names;
     }
 
+    private Dictionary<string, DiskExtent[]> ReadVolumes(RemovalDisk disk, AdapterAssignments.Assignment? assignment = null)
+    {
+        try
+        {
+            return ValidateVolumes(disk, Snapshot(disk));
+        }
+        catch (IOException first) when (assignment is not null && !string.IsNullOrWhiteSpace(disk.Serial)
+            && first is ChildNotPresentException or NativeFileIO.VolumeNotPresentException)
+        {
+            // Restart only this read, before opening any preparation handles.
+            // Force confirmation and the initial disk lookup cannot enter this path.
+            Trace.WriteLine($"Repeating volume discovery for device {disk.Address.DWordDeviceNumber:X6}. {first}");
+            try
+            {
+                var observed = first is NativeFileIO.VolumeNotPresentException volume
+                    ? ValidateVolumes(disk, volume.Observed) : null;
+                VerifyDisk(assignment, disk);
+                var current = ValidateVolumes(disk, Snapshot(disk));
+                VerifyDisk(assignment, disk);
+                if ((current.Count == 0) || (observed is not null && !ContainsVolumes(current, observed)))
+                {
+                    throw new IOException("Cannot confirm volume membership after incomplete discovery.");
+                }
+
+                return current;
+            }
+            catch (Exception failure) when (failure is not OperationCanceledException)
+            {
+                throw new IOException($"Cannot rediscover volumes on device {disk.Address.DWordDeviceNumber:X6}.",
+                                      new AggregateException(first, failure));
+            }
+        }
+    }
+
     internal PreparedVolumes AcquireVolumes(AdapterAssignments.Assignment assignment, RemovalDisk disk, Action verify,
                                             DeviceRemovalTarget? retry = null)
     {
@@ -217,7 +271,7 @@ internal abstract class DeviceRemoval
 
         try
         {
-            var names = ReadVolumes(disk);
+            var names = ReadVolumes(disk, assignment);
             retry?.VerifyVolumes(names);
             foreach (var entry in names)
             {

@@ -428,6 +428,287 @@ public sealed class RemovalTests
         devices.AssertClosed();
     }
 
+    private static void FailChildLookup(Exception error)
+        => _ = DeviceRemoval.ResolveDevicePath(7, [12u], _ => throw error);
+
+    private static void FailMembership(Exception error, DiskExtent[]? observed = null)
+        => _ = NativeFileIO.CollectDiskVolumes(2, ["A", "B"], name => name == "A" && observed is not null
+            ? observed : throw error, default);
+
+    private static void FailDiscovery(Win32Exception error)
+    {
+        if (error.NativeErrorCode == NativeConstants.ERROR_DEV_NOT_EXIST)
+        {
+            FailChildLookup(error);
+        }
+        else
+        {
+            FailMembership(error);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, NativeConstants.ERROR_DEV_NOT_EXIST)]
+    [InlineData(true, NativeConstants.ERROR_DEV_NOT_EXIST)]
+    [InlineData(false, NativeConstants.ERROR_NO_SUCH_DEVICE)]
+    [InlineData(true, NativeConstants.ERROR_NO_SUCH_DEVICE)]
+    public void DepartingSiblingAllowsOneFreshSnapshotWithinASingleSafeAttempt(bool assigned, int code)
+    {
+        var devices = new Devices();
+        var inspections = 0;
+        var snapshots = 0;
+        devices.OnInspect = () => inspections++;
+        devices.OnOperation = operation =>
+        {
+            if (operation == "snapshot")
+            {
+                if (++snapshots == 1)
+                {
+                    inspections = 0;
+                    FailDiscovery(new(code));
+                }
+
+                Assert.True(inspections > 0);
+                Assert.Empty(devices.Handles);
+                inspections = 0;
+            }
+            else if (operation == "probe A")
+            {
+                Assert.True(inspections > 0);
+            }
+        };
+
+        devices.RemoveSafely(assigned);
+
+        Assert.Equal(["snapshot", "snapshot", "probe A", "state A", "open A", "filesystem A",
+                      "flush A", "lock A", "dismount A", "offline A", "remove 7"], devices.Calls);
+        Assert.Equal(2, devices.Handles.Count);
+        devices.AssertClosed();
+    }
+
+    [Theory]
+    [InlineData(NativeConstants.ERROR_DEV_NOT_EXIST)]
+    [InlineData(NativeConstants.ERROR_NO_SUCH_DEVICE)]
+    public void PersistentDiscoveryFailurePreservesBothCausesWithoutOfferingARemovalTarget(int code)
+    {
+        var devices = new Devices();
+        var first = new Win32Exception(code, "first");
+        var second = new Win32Exception(code, "second");
+        devices.OnOperation = _ => FailDiscovery(devices.Calls.Count == 1 ? first : second);
+
+        var error = Assert.Throws<IOException>(() => devices.RemoveDeviceSafe(7));
+
+        var failures = Assert.IsType<AggregateException>(error.InnerException).InnerExceptions;
+        Assert.Collection(failures, failure => Assert.Same(first, failure.InnerException),
+                                    failure => Assert.Same(second, failure.InnerException));
+        Assert.Contains(code == NativeConstants.ERROR_DEV_NOT_EXIST ? "12" : "A", failures[0].Message);
+        Assert.Equal(["snapshot", "snapshot"], devices.Calls);
+        Assert.Empty(devices.Handles);
+    }
+
+    [Theory]
+    [InlineData("gone", 1)]
+    [InlineData("generation", 1)]
+    [InlineData("serial", 1)]
+    [InlineData("geometry", 1)]
+    [InlineData("generation", 2)]
+    [InlineData("serial", 2)]
+    [InlineData("geometry", 2)]
+    public void RecoveryChecksTheOriginalAssignmentAndDiskAroundTheFreshRead(string change, int when)
+    {
+        var devices = new Devices();
+        devices.OnOperation = action =>
+        {
+            Assert.Equal("snapshot", action);
+            if (devices.Calls.Count == when)
+            {
+                switch (change)
+                {
+                    case "gone":
+                        devices.Reply = _ => null;
+                        break;
+                    case "generation":
+                        _ = devices.Table.Submit(() => devices.Disk, default);
+                        break;
+                    case "serial":
+                        devices.Identity = devices.Identity with { Serial = "other" };
+                        break;
+                    case "geometry":
+                        devices.Reply = number => new(number, devices.Disk.DiskSize, 512, 0, devices.Disk.Flags, null, null);
+                        break;
+                }
+            }
+
+            if (devices.Calls.Count == 1)
+            {
+                FailChildLookup(new Win32Exception(NativeConstants.ERROR_DEV_NOT_EXIST));
+            }
+        };
+
+        Assert.Throws<IOException>(() => devices.RemoveDeviceSafe(7));
+
+        Assert.Equal(Enumerable.Repeat("snapshot", when), devices.Calls);
+        Assert.Empty(devices.Handles);
+    }
+
+    [Theory]
+    [InlineData("empty")]
+    [InlineData("missing")]
+    [InlineData("moved")]
+    [InlineData("spanned")]
+    [InlineData("originally spanned")]
+    public void IncompleteMembershipCannotDiscardConflictingEvidence(string change)
+    {
+        var devices = new Devices();
+        var observed = Extent();
+        switch (change)
+        {
+            case "empty":
+                devices.Volumes.Clear();
+                break;
+            case "missing":
+                devices.Volumes.Clear();
+                devices.Volumes["C"] = Extent();
+                break;
+            case "moved":
+                devices.Volumes["A\\"] = Extent(2, 16384);
+                break;
+            case "spanned":
+                devices.Volumes["A\\"] = [.. Extent(), .. Extent(3)];
+                break;
+            case "originally spanned":
+                observed = [.. Extent(), .. Extent(3)];
+                break;
+        }
+
+        devices.OnOperation = _ =>
+        {
+            if (devices.Calls.Count == 1)
+            {
+                FailMembership(new Win32Exception(NativeConstants.ERROR_NO_SUCH_DEVICE), change == "empty" ? null : observed);
+            }
+        };
+
+        Assert.Throws<IOException>(() => devices.RemoveDeviceSafe(7));
+
+        Assert.Equal(change == "originally spanned" ? ["snapshot"] : ["snapshot", "snapshot"], devices.Calls);
+        Assert.Empty(devices.Handles);
+    }
+
+    [Theory]
+    [InlineData("serial")]
+    [InlineData("initial")]
+    [InlineData("other child error")]
+    [InlineData("other volume error")]
+    [InlineData("mixed children")]
+    [InlineData("raw error")]
+    [InlineData("open")]
+    public void RecoveryRequiresAPositiveIdentityAndAnIsolatedDiscoveryFailure(string condition)
+    {
+        var devices = new Devices();
+        var missing = new Win32Exception(NativeConstants.ERROR_DEV_NOT_EXIST);
+        switch (condition)
+        {
+            case "serial":
+                devices.Identity = devices.Identity with { Serial = null };
+                devices.OnOperation = _ => FailChildLookup(missing);
+                break;
+            case "initial":
+                devices.OnInspect = () => FailChildLookup(missing);
+                break;
+            case "other child error":
+                devices.OnOperation = _ => FailChildLookup(new IOException("CONFIGRET=0xD"));
+                break;
+            case "other volume error":
+                devices.OnOperation = _ => FailMembership(missing);
+                break;
+            case "mixed children":
+                devices.OnOperation = operation =>
+                    _ = DeviceRemoval.ResolveDevicePath(7, [12u, 13u], child =>
+                        child == 12 ? throw missing : throw new UnauthorizedAccessException());
+                break;
+            case "raw error":
+                devices.OnOperation = _ => throw missing;
+                break;
+            case "open":
+                devices.OnOperation = _ => throw new DriveNotFoundException("Open failed", missing);
+                break;
+        }
+
+        var error = Record.Exception(() => devices.RemoveDeviceSafe(7));
+
+        Assert.NotNull(error);
+        Assert.IsNotType<DeviceRemovalPreparationException>(error);
+        Assert.Equal(condition == "initial" ? [] : ["snapshot"], devices.Calls);
+        Assert.Empty(devices.Handles);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OnlyCompleteDiscoveryCanSupplyATargetAndItsFullMembershipStillApplies(bool force)
+    {
+        var devices = new Devices();
+        devices.AddSecondVolume();
+        devices.OnOperation = operation =>
+        {
+            if (operation == "snapshot" && devices.Calls.Count == 1)
+            {
+                FailMembership(new Win32Exception(NativeConstants.ERROR_NO_SUCH_DEVICE), Extent());
+            }
+            else if (operation == "lock B")
+            {
+                throw new Win32Exception(NativeConstants.ERROR_ACCESS_DENIED);
+            }
+        };
+
+        var blocked = Assert.Throws<DeviceRemovalPreparationException>(() => devices.RemoveDeviceSafe(7));
+        Assert.Equal(DeviceRemovalRetryReason.VolumeLockDenied, blocked.Reason);
+        Assert.Equal("B", blocked.VolumeName);
+        devices.AssertClosed();
+
+        devices.Calls.Clear();
+        _ = devices.Volumes.Remove("B");
+        var error = Assert.ThrowsAny<IOException>(() => devices.RetryDeviceRemoval(blocked.Target, force));
+        Assert.IsNotType<DeviceRemovalPreparationException>(error);
+        Assert.Equal(force ? ["snapshot"] : ["snapshot", "snapshot"], devices.Calls);
+        Assert.Throws<InvalidOperationException>(() => devices.RetryDeviceRemoval(blocked.Target, force));
+        devices.AssertClosed();
+    }
+
+    [Theory]
+    [InlineData("flush A")]
+    [InlineData("lock A")]
+    [InlineData("dismount A")]
+    [InlineData("offline A")]
+    [InlineData("remove 7")]
+    public void DiscoveryErrorsAfterSubmissionCannotRestartPreparation(string operation)
+    {
+        var devices = new Devices();
+        var missing = new Win32Exception(NativeConstants.ERROR_DEV_NOT_EXIST);
+        devices.OnOperation = action =>
+        {
+            if (action == operation)
+            {
+                if (action == "remove 7")
+                {
+                    throw missing;
+                }
+
+                devices.OnInspect = () => FailChildLookup(missing);
+            }
+        };
+
+        var failure = Record.Exception(() => devices.RemoveDeviceSafe(7));
+
+        Assert.NotNull(failure);
+        Assert.IsNotType<DeviceRemovalPreparationException>(failure);
+        Assert.Single(devices.Calls, action => action == "snapshot");
+        var mutations = new[] { "flush A", "lock A", "dismount A", "offline A", "remove 7" };
+        Assert.Equal(mutations.Take(Array.IndexOf(mutations, operation) + 1), devices.Calls.Where(mutations.Contains));
+        devices.AssertClosed();
+    }
+
     private static void MissingName()
         => _ = DeviceRemoval.ResolveDevicePath(7, [1u], _ => ("other", new SCSI_ADDRESS(1, 8)));
 

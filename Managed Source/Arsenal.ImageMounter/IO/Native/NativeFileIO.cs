@@ -4765,6 +4765,16 @@ Currently, the following application has files open on this volume:
         return MemoryMarshal.Cast<byte, DiskExtent>(buffer[8..]).ToArray();
     }
 
+    // A failed name may belong to a retiring sibling or to the selected disk.
+    // Earlier matches can disprove a later snapshot, never authorize removal.
+    internal sealed class VolumeNotPresentException(string name, Win32Exception error,
+                                                     IReadOnlyDictionary<string, DiskExtent[]> observed)
+        : IOException($"Cannot determine disk membership for {name}.", error)
+    {
+        internal IReadOnlyDictionary<string, DiskExtent[]> Observed { get; }
+            = observed.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray(), StringComparer.OrdinalIgnoreCase);
+    }
+
     internal static IReadOnlyDictionary<string, DiskExtent[]> CollectDiskVolumes(uint diskNumber,
         IEnumerable<string> names, Func<string, DiskExtent[]?> query, CancellationToken token)
     {
@@ -4789,7 +4799,9 @@ Currently, the following application has files open on this volume:
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 token.ThrowIfCancellationRequested();
-                throw new IOException($"Cannot determine disk membership for {name}.", ex);
+                throw ex is Win32Exception { NativeErrorCode: NativeConstants.ERROR_NO_SUCH_DEVICE } missing
+                    ? new VolumeNotPresentException(name, missing, result)
+                    : new IOException($"Cannot determine disk membership for {name}.", ex);
             }
         }
 
