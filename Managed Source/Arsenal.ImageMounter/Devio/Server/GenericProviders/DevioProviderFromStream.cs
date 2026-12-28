@@ -36,8 +36,15 @@ namespace Arsenal.ImageMounter.Devio.Server.GenericProviders;
 /// Class that implements <see>IDevioProvider</see> interface with a System.IO.Stream
 /// object as storage backend.
 /// </summary>
-public class DevioProviderFromStream : IDevioProvider
+public class DevioProviderFromStream : IDevioProvider, IProviderStorage
 {
+    internal Func<ProviderStorage>? StorageQuery { get; init; }
+
+    ProviderStorage IProviderStorage.GetStorage()
+        => GetType() == typeof(DevioProviderFromStream) && Volatile.Read(ref disposedValue) == 0
+            ? StorageQuery?.Invoke() ?? ProviderStorage.FromStream(BaseStream)
+            : ProviderStorage.Unknown;
+
     /// <summary>
     /// Stream object used by this instance.
     /// </summary>

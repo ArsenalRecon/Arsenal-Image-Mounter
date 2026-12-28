@@ -19,8 +19,13 @@ using System.Threading.Tasks;
 
 namespace Arsenal.ImageMounter.Devio.Server.GenericProviders;
 
-public class DevioProviderWithOffset : IDevioProvider
+public class DevioProviderWithOffset : IDevioProvider, IProviderStorage
 {
+    ProviderStorage IProviderStorage.GetStorage()
+        => GetType() == typeof(DevioProviderWithOffset) && !IsDisposed
+            ? ProviderStorage.FromProvider(BaseProvider)
+            : ProviderStorage.Unknown;
+
     /// <summary>
     /// Event when object is about to be disposed
     /// </summary>

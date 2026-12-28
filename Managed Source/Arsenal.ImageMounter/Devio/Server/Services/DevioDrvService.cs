@@ -427,6 +427,12 @@ public partial class DevioDrvService(string objectName, IDevioProvider devioProv
     private readonly ManualResetEvent closedEvent = new(initialState: true);
 
     /// <summary>
+    /// Optional host notification with the endpoint name and immutable provider evidence,
+    /// before the endpoint becomes visible. No ownership passes to the observer.
+    /// </summary>
+    public static event Action<string, ProviderStorage>? StorageObserved;
+
+    /// <summary>
     /// Runs service that acts as server end in Devio Driver based communication. It will first wait for
     /// a client to connect, then serve client I/O requests and when client finally requests service to terminate, this
     /// method returns to caller. To run service in a worker thread that automatically disposes this object after client
@@ -434,6 +440,15 @@ public partial class DevioDrvService(string objectName, IDevioProvider devioProv
     /// </summary>
     public override bool StartServiceThread()
     {
+        try
+        {
+            StorageObserved?.Invoke(ObjectName, ProviderStorage.FromProvider(DevioProvider));
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine(ex);
+        }
+
         Trace.WriteLine($"Creating Devio Driver communication object '{ObjectName}'.");
 
         try

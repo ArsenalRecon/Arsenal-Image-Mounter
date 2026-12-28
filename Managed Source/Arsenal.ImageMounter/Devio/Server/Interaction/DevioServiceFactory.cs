@@ -243,8 +243,8 @@ public static class DevioServiceFactory
                 }
                 else
                 {
-                    virtualdisk = VirtualDisk.OpenDisk(Imagefile, DiskAccess, useAsync: true)
-                        ?? throw new NotSupportedException($"Cannot open '{Imagefile}' with DiscUtils libraries");
+                    virtualdisk = ProviderStorage.OpenDisk(() => VirtualDisk.OpenDisk(Imagefile, DiskAccess, useAsync: true)
+                        ?? throw new NotSupportedException($"Cannot open '{Imagefile}' with DiscUtils libraries"));
                 }
 
                 break;
@@ -281,7 +281,8 @@ public static class DevioServiceFactory
         try
         {
             geometry ??= Geometry.FromCapacity(provider.Length, (int)provider.SectorSize);
-            return new DiscUtils.Raw.Disk(new DevioDirectStream(provider, ownsProvider), Ownership.Dispose, geometry);
+            return ProviderStorage.Bind(new DiscUtils.Raw.Disk(new DevioDirectStream(provider, ownsProvider), Ownership.Dispose, geometry),
+                                        () => ProviderStorage.FromProvider(provider));
         }
         catch
         {
@@ -744,8 +745,8 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
                             if (UseExistingDifferencingDisk(ref DifferencingPath))
                             {
                                 Disk?.Dispose();
-                                Disk = VirtualDisk.OpenDisk(DifferencingPath, System.IO.FileAccess.ReadWrite)
-                                    ?? throw new InvalidDataException($"Failed to open existing diff image '{DifferencingPath}'");
+                                Disk = ProviderStorage.OpenDisk(() => VirtualDisk.OpenDisk(DifferencingPath, System.IO.FileAccess.ReadWrite)
+                                    ?? throw new InvalidDataException($"Failed to open existing diff image '{DifferencingPath}'"));
 
                                 break;
                             }
@@ -753,7 +754,7 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
                             File.Delete(DifferencingPath);
                         }
 
-                        var diffDisk = Disk.CreateDifferencingDisk(DifferencingPath);
+                        var diffDisk = ProviderStorage.OpenDisk(() => Disk.CreateDifferencingDisk(DifferencingPath));
 
                         Disk.Dispose();
 
@@ -785,7 +786,8 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
 
             var provider = new DevioProviderFromStream(DiskStream, ownsStream: true)
             {
-                CustomSectorSize = logicalSectorSize
+                CustomSectorSize = logicalSectorSize,
+                StorageQuery = () => ProviderStorage.FromDisk(Disk)
             };
 
             provider.Disposed += (sender, e)
@@ -879,10 +881,11 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
         => OpenMultiPartRaw(Imagefile, DiskAccess, ShareMode, NativeStruct.GetSectorSizeFromFileName(Imagefile));
 
     private static IDevioProvider OpenMultiPartRaw(string imageFile, FileAccess access, FileShare share, uint sectorSize)
-        => new DevioProviderFromStream(new MultiPartFileStream(imageFile, access, share), ownsStream: true)
-        {
-            CustomSectorSize = sectorSize
-        };
+    {
+        var parts = new MultiPartFileStream(imageFile, access, share);
+        parts.SealMembers();
+        return new DevioProviderFromStream(parts, ownsStream: true) { CustomSectorSize = sectorSize };
+    }
 
     /// <summary>
     /// Creates an object, of an IDevioProvider implementing class, to support devio proxy server end

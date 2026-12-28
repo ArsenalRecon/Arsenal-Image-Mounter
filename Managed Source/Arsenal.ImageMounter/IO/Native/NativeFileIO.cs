@@ -669,7 +669,7 @@ public static partial class NativeFileIO
         [LibraryImport("ntdll")]
         internal static partial int NtDuplicateObject(SafeHandle SourceProcessHandle, nint SourceHandle, nint TargetProcessHandle, out SafeFileHandle TargetHandle, FileSystemRights DesiredAccess, uint HandleAttributes, uint Options);
 
-        [LibraryImport("kernel32", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+        [LibraryImport("kernel32", EntryPoint = "GetFinalPathNameByHandleW", SetLastError = true)]
         internal static partial int GetFinalPathNameByHandle(SafeFileHandle ObjectHandle, SafeBuffer filePath, int filePathSize, int flags);
 
         [LibraryImport("kernel32", SetLastError = true)]
