@@ -190,6 +190,8 @@ internal abstract class DeviceRemoval
     {
         internal List<(string Name, DiskExtent[] Extents, SafeFileHandle Handle)> Locked { get; } = [];
 
+        internal List<(string Name, DiskExtent[] Extents)> Unmounted { get; } = [];
+
         private bool rechecked;
 
         // Shared by all volumes of this attempt. Both observations are from
@@ -215,6 +217,13 @@ internal abstract class DeviceRemoval
                 volume.Handle.Dispose();
             }
         }
+    }
+
+    private RemovalState ProbeVolume(string name, DiskExtent[] extents)
+    {
+        using var probe = OpenVolume(name, 0);
+        VerifyVolume(probe, extents);
+        return State(probe, fileSystem: false);
     }
 
     private void VerifyVolume(SafeFileHandle handle, DiskExtent[] expected)
@@ -345,49 +354,74 @@ internal abstract class DeviceRemoval
                 VerifyVolume(handle, extents);
             }
 
-            foreach (var entry in names)
+            void PrepareVolume(string name, DiskExtent[] extents, bool recheck)
             {
-                var name = entry.Key;
+                void Report(string message)
+                    => Trace.WriteLine($"Safe removal {assignment.Reply.DeviceNumber:X6}, {(retry is null ? "initial" : "retry")}, "
+                        + $"volume {name}, {message}.");
+
                 DeviceRemovalPreparationException Failure(DeviceRemovalRetryReason reason, Exception error)
                     => new(reason, name, error, new(assignment, disk, names));
 
                 try
                 {
                     _ = verify();
-                    using (var probe = OpenVolume(name, 0))
+                    var state = ProbeVolume(name, extents);
+                    if (state == RemovalState.Unmounted)
                     {
-                        VerifyVolume(probe, entry.Value);
-                        if (State(probe, fileSystem: false) != RemovalState.Writable)
-                        {
-                            continue;
-                        }
+                        prepared.Unmounted.Add((name, extents));
+                        Report(recheck ? "still unmounted at recheck" : "skipped as unmounted");
+                    }
+                    else if (recheck)
+                    {
+                        Report($"mount recheck returned {state}");
+                    }
+
+                    if (state != RemovalState.Writable)
+                    {
+                        return;
                     }
 
                     _ = verify();
                     var handle = OpenVolume(name, FileAccess.ReadWrite);
                     try
                     {
-                        VerifyVolume(handle, entry.Value);
-                        if (State(handle, fileSystem: true) != RemovalState.Writable)
+                        VerifyVolume(handle, extents);
+                        var fileSystem = State(handle, fileSystem: true);
+                        if (fileSystem != RemovalState.Writable)
                         {
-                            continue;
+                            if (recheck)
+                            {
+                                Report($"file system excluded after recheck ({fileSystem})");
+                            }
+
+                            return;
                         }
 
                         var beforeFlush = verify();
-                        VerifyVolume(handle, entry.Value);
+                        VerifyVolume(handle, extents);
                         Flush(handle);
-                        VerifyBeforeLock(beforeFlush, handle, entry.Value);
+                        VerifyBeforeLock(beforeFlush, handle, extents);
                         try
                         {
                             Lock(handle);
                         }
                         catch (Win32Exception ex) when (ex.NativeErrorCode == NativeConstants.ERROR_ACCESS_DENIED)
                         {
+                            if (recheck)
+                            {
+                                Report("lock denied after recheck");
+                            }
+
                             throw Failure(DeviceRemovalRetryReason.VolumeLockDenied, ex);
                         }
 
-                        prepared.Locked.Add((name, entry.Value, handle));
+                        prepared.Locked.Add((name, extents, handle));
                         handle = null;
+                        if (recheck)
+                        {
+                            Report("locked after recheck");
+                        }
                     }
                     finally
                     {
@@ -401,6 +435,23 @@ internal abstract class DeviceRemoval
                 catch (Exception ex) when (ex is not DeviceRemovalPreparationException)
                 {
                     throw new IOException($"Cannot prepare volume {name} for safe removal.", ex);
+                }
+            }
+
+            foreach (var entry in names)
+            {
+                PrepareVolume(entry.Key, entry.Value, recheck: false);
+            }
+
+            // A volume can mount while another lock is pending. Take one
+            // snapshot so a still-unmounted volume cannot extend this pass.
+            if (prepared.Unmounted.Count != 0)
+            {
+                var skipped = prepared.Unmounted.ToArray();
+                prepared.Unmounted.Clear();
+                foreach (var (name, extents) in skipped)
+                {
+                    PrepareVolume(name, extents, recheck: true);
                 }
             }
 
@@ -553,6 +604,29 @@ internal abstract class DeviceRemoval
                 }
             }
 
+            // A skipped volume remains online and may have mounted during
+            // dismount or offline. It is too late to acquire more locks.
+            foreach (var (name, extents) in prepared.Unmounted)
+            {
+                _ = Verify();
+                RemovalState state;
+                try
+                {
+                    state = ProbeVolume(name, extents);
+                }
+                catch (Exception ex)
+                {
+                    throw new IOException($"Cannot verify volume {name} before removing device {number:X6}.", ex);
+                }
+
+                Trace.WriteLine($"Safe removal {number:X6}, {(retry is null ? "initial" : "retry")}, "
+                    + $"volume {name}, final mount check returned {state}.");
+                if (state == RemovalState.Writable)
+                {
+                    throw new IOException($"Volume {name} mounted during removal of device {number:X6}.");
+                }
+            }
+
             // Serialize the final generation check and the one remove request.
             // The driver has no cross-process compare-and-remove.
             _ = Verify();
@@ -578,13 +652,9 @@ internal abstract class DeviceRemoval
                 try
                 {
                     _ = Verify();
-                    using (var probe = OpenVolume(volume.Name, 0))
+                    if (ProbeVolume(volume.Name, volume.Extents) != RemovalState.Offline)
                     {
-                        VerifyVolume(probe, volume.Extents);
-                        if (State(probe, fileSystem: false) != RemovalState.Offline)
-                        {
-                            continue;
-                        }
+                        continue;
                     }
 
                     _ = Verify();

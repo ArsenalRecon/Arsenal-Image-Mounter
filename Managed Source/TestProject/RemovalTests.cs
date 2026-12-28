@@ -1553,8 +1553,413 @@ public sealed class RemovalTests
         using var empty = devices.Acquire();
         devices.Identity = devices.Identity with { Writable = false };
         using var readOnly = devices.Acquire();
+        Assert.Empty(empty.Unmounted);
+        Assert.Empty(readOnly.Unmounted);
         Assert.Equal(["snapshot"], devices.Calls);
         Assert.Empty(devices.Handles);
+    }
+
+    [Fact]
+    public void OnlyUnmountedVolumesAreTrackedByNormalizedNameAndExtents()
+    {
+        var devices = new Devices();
+        devices.AddSecondVolume();
+        devices.Volumes.Add("a", Extent());
+        devices.Volumes.Add("C", [.. Extent(2, 32768), .. Extent(2, 49152)]);
+        devices.Volumes.Add("D", Extent(2, 65536));
+        devices.Volumes.Add("E", Extent(2, 81920));
+        devices.Volumes.Add("F", Extent(2, 98304));
+        devices.Volumes.Add("G", Extent(2, 114688));
+        devices.ReadExtents = name => name == "A" ? Extent() : devices.Volumes[name];
+        devices.States["state A"] = RemovalState.Unmounted;
+        devices.States["state C"] = RemovalState.Unmounted;
+        devices.States["state D"] = RemovalState.ReadOnly;
+        devices.States["state E"] = RemovalState.Offline;
+        devices.States["state F"] = RemovalState.Locked;
+        devices.States["filesystem G"] = RemovalState.Raw;
+
+        using (var prepared = devices.Acquire())
+        {
+            Assert.Equal("B", Assert.Single(prepared.Locked).Name);
+            Assert.Equal(["A", "C"], prepared.Unmounted.Select(volume => volume.Name));
+            Assert.Equal(Extent(), prepared.Unmounted[0].Extents);
+            Assert.Equal([.. Extent(2, 32768), .. Extent(2, 49152)], prepared.Unmounted[1].Extents);
+            Assert.Equal(["open B", "open G"], devices.Calls.Where(action => action.StartsWith("open ")));
+            Assert.Equal(11, devices.Handles.Count);
+            Assert.Equal(["probe A", "probe B", "probe C", "probe D", "probe E", "probe F", "probe G", "probe A", "probe C"],
+                         devices.Calls.Where(action => action.StartsWith("probe ")));
+            Assert.Same(prepared.Locked[0].Handle, Assert.Single(devices.Handles.Keys, handle => !handle.IsClosed));
+        }
+
+        devices.AssertClosed();
+    }
+
+    [Fact]
+    public void RetryAfterSecondLockDenialStartsWithFreshMountStates()
+    {
+        var devices = new Devices();
+        devices.AddSecondVolume();
+        devices.Volumes.Add("C", Extent(2, 32768));
+        devices.ReadExtents = name => name == "A" ? Extent() : devices.Volumes[name];
+        devices.States["state A"] = RemovalState.Unmounted;
+        devices.OnOperation = action =>
+        {
+            if (action == "lock C")
+            {
+                throw new Win32Exception(NativeConstants.ERROR_ACCESS_DENIED);
+            }
+        };
+
+        var denied = Assert.Throws<DeviceRemovalPreparationException>(() => devices.RemoveDeviceSafe(7));
+        Assert.Equal(DeviceRemovalRetryReason.VolumeLockDenied, denied.Reason);
+        Assert.Equal(["lock B", "lock C"], devices.Calls.Where(action => action.StartsWith("lock ")));
+        devices.AssertClosed();
+
+        devices.Calls.Clear();
+        devices.OnOperation = null;
+        devices.States.Clear();
+        devices.RetryDeviceRemoval(denied.Target, force: false);
+        Assert.Single(devices.Calls, action => action == "probe A");
+        Assert.Equal(["lock A", "lock B", "lock C"], devices.Calls.Where(action => action.StartsWith("lock ")));
+        Assert.Equal("remove 7", devices.Calls.Last());
+        devices.AssertClosed();
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public void RetryLocksAVolumeThatRemountsDuringAnotherLock(bool assigned, bool reverse)
+    {
+        var devices = new Devices();
+        devices.AddSecondVolume();
+        devices.OnOperation = action =>
+        {
+            if (action == "lock B")
+            {
+                throw new Win32Exception(NativeConstants.ERROR_ACCESS_DENIED);
+            }
+        };
+
+        var denied = Assert.Throws<DeviceRemovalPreparationException>(() => devices.RemoveSafely(assigned));
+        Assert.Equal("B", denied.VolumeName);
+        Assert.Contains("lock A", devices.Calls);
+        devices.AssertClosed();
+
+        // A's successful first lock dismounted it. On retry it finishes
+        // mounting while B's lock is pending, as in the two-volume trace.
+        devices.Calls.Clear();
+        if (reverse)
+        {
+            devices.Volumes.Clear();
+            devices.AddSecondVolume();
+            devices.Volumes[@"A\"] = Extent();
+        }
+
+        devices.States["state A"] = RemovalState.Unmounted;
+        devices.OnOperation = action =>
+        {
+            if (action == "lock B")
+            {
+                devices.States["state A"] = RemovalState.Writable;
+            }
+        };
+
+        devices.RetryDeviceRemoval(denied.Target, force: false);
+        Assert.Equal(["flush B", "lock B", "flush A", "lock A", "dismount B", "dismount A", "offline B", "offline A", "remove 7"],
+                     devices.Calls.Where(action => action.Split(' ')[0] is "flush" or "lock" or "dismount" or "offline" or "remove"));
+        Assert.Equal(reverse ? 1 : 2, devices.Calls.Count(action => action == "probe A"));
+        Assert.Single(devices.Calls, action => action == "snapshot");
+        devices.AssertClosed();
+    }
+
+    private static Devices WithUnmountedFirstVolume()
+    {
+        var devices = new Devices();
+        devices.AddSecondVolume();
+        devices.States["state A"] = RemovalState.Unmounted;
+        return devices;
+    }
+
+    [Fact]
+    public void RecheckLocksOnlyNewlyMountedWritableFileSystems()
+    {
+        var devices = new Devices();
+        devices.Volumes.Add("C", Extent(2, 32768));
+        devices.Volumes.Add("D", Extent(2, 49152));
+        devices.Volumes.Add("E", Extent(2, 65536));
+        devices.AddSecondVolume();
+        devices.ReadExtents = name => name == "A" ? Extent() : devices.Volumes[name];
+        devices.States["state A"] = RemovalState.Unmounted;
+        devices.States["state C"] = RemovalState.Unmounted;
+        devices.States["state D"] = RemovalState.Unmounted;
+        devices.States["state E"] = RemovalState.Unmounted;
+        devices.OnOperation = action =>
+        {
+            if (action == "lock B")
+            {
+                devices.States.Clear();
+                devices.States["state E"] = RemovalState.Unmounted;
+                devices.States["filesystem D"] = RemovalState.Raw;
+            }
+        };
+
+        using (var prepared = devices.Acquire())
+        {
+            Assert.Equal(["B", "A", "C"], prepared.Locked.Select(volume => volume.Name));
+            Assert.All(prepared.Locked, volume => Assert.False(volume.Handle.IsClosed));
+            Assert.Equal("E", Assert.Single(prepared.Unmounted).Name);
+            Assert.Equal(["flush B", "flush A", "flush C"], devices.Calls.Where(action => action.StartsWith("flush ")));
+            Assert.Single(devices.Calls, action => action == "filesystem D");
+            Assert.DoesNotContain("open E", devices.Calls);
+            Assert.Equal(2, devices.Calls.Count(action => action == "probe E"));
+        }
+
+        devices.AssertClosed();
+    }
+
+    [Theory]
+    [InlineData("probe A")]
+    [InlineData("state A")]
+    [InlineData("open A")]
+    [InlineData("filesystem A")]
+    [InlineData("flush A")]
+    [InlineData("lock A")]
+    [InlineData("extents")]
+    [InlineData("serial")]
+    [InlineData("missing name")]
+    public void FailedMountRecheckReleasesEarlierLocksBeforeExplicitDismount(string failure)
+    {
+        var devices = WithUnmountedFirstVolume();
+        devices.OnOperation = action =>
+        {
+            if (action == "lock B")
+            {
+                devices.States.Clear();
+                switch (failure)
+                {
+                    case "extents":
+                        devices.ReadExtents = _ => Extent(3);
+                        break;
+                    case "serial":
+                        devices.Identity = devices.Identity with { Serial = "other" };
+                        break;
+                    case "missing name":
+                        devices.OnInspect = MissingName;
+                        break;
+                }
+            }
+            else if (action == failure && devices.Calls.Contains("lock B"))
+            {
+                throw new Win32Exception(NativeConstants.ERROR_ACCESS_DENIED);
+            }
+        };
+
+        var error = Assert.ThrowsAny<IOException>(() => devices.RemoveDeviceSafe(7));
+        if (failure is "lock A" or "missing name")
+        {
+            var preparation = Assert.IsType<DeviceRemovalPreparationException>(error);
+            Assert.Equal("A", preparation.VolumeName);
+            var reason = failure == "lock A" ? DeviceRemovalRetryReason.VolumeLockDenied : DeviceRemovalRetryReason.DeviceNameUnavailable;
+            Assert.Equal(reason, preparation.Reason);
+        }
+        else
+        {
+            _ = Assert.IsType<IOException>(error);
+        }
+
+        Assert.Contains("lock B", devices.Calls);
+        Assert.DoesNotContain(devices.Calls, action => action.Split(' ')[0] is "dismount" or "offline" or "remove");
+        devices.AssertClosed();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void MountRecheckSharesThePostFlushAllowance(bool alreadySpent)
+    {
+        var devices = WithUnmountedFirstVolume();
+        devices.OnOperation = action =>
+        {
+            if (action == "lock B")
+            {
+                devices.States.Clear();
+            }
+            else if (action == "flush A" || (alreadySpent && action == "flush B"))
+            {
+                InterruptNextInspection(devices, address: action == "flush A");
+            }
+        };
+
+        if (alreadySpent)
+        {
+            var error = Assert.Throws<IOException>(() => devices.RemoveDeviceSafe(7));
+            Assert.Equal(55, Assert.IsType<NativeFileIO.RemovalChildException>(error.InnerException).ScsiAddressError);
+            Assert.Equal("flush A", devices.Calls.Last());
+        }
+        else
+        {
+            devices.RemoveDeviceSafe(7);
+            Assert.Single(devices.Calls, action => action == "lock A");
+            Assert.Equal("remove 7", devices.Calls.Last());
+        }
+
+        Assert.Single(devices.Calls, action => action == "flush A");
+        Assert.Single(devices.Calls, action => action == "lock B");
+        devices.AssertClosed();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RemountDuringOfflineStopsRemovalAndRestoresOnlyTheNewlyOfflineVolume(bool assigned)
+    {
+        var devices = WithUnmountedFirstVolume();
+        devices.Volumes.Add("C", Extent(2, 32768));
+        devices.ReadExtents = name => name == "A" ? Extent() : devices.Volumes[name];
+        devices.Offline.Add("C");
+        devices.OnOperation = action =>
+        {
+            if (action == "offline B")
+            {
+                devices.States.Clear();
+            }
+        };
+
+        var error = Assert.Throws<IOException>(() => devices.RemoveSafely(assigned));
+        Assert.Contains("Volume A", error.Message);
+        Assert.Equal(["lock B", "dismount B", "offline B", "online B"],
+                     devices.Calls.Where(action => action.Split(' ')[0] is "lock" or "dismount" or "offline" or "online" or "remove"));
+        Assert.Equal("C", Assert.Single(devices.Offline));
+        Assert.DoesNotContain("open A", devices.Calls);
+        devices.AssertClosed();
+    }
+
+    [Fact]
+    public void FinalMountCheckCanStopRemovalEvenWithoutEarlierLocks()
+    {
+        var devices = new Devices();
+        devices.States["state A"] = RemovalState.Unmounted;
+        var probes = 0;
+        devices.OnOperation = action =>
+        {
+            if (action == "state A" && ++probes == 3)
+            {
+                devices.States.Clear();
+            }
+        };
+
+        var error = Assert.Throws<IOException>(() => devices.RemoveDeviceSafe(7));
+        Assert.Contains("Volume A", error.Message);
+        Assert.Equal(["snapshot", "probe A", "state A", "probe A", "state A", "probe A", "state A"], devices.Calls);
+        devices.AssertClosed();
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("extents")]
+    [InlineData("state")]
+    public void InconclusiveFinalProbeStopsRemovalWithoutOfferingForce(string failure)
+    {
+        var devices = WithUnmountedFirstVolume();
+        devices.OnOperation = action =>
+        {
+            if (action == "offline B")
+            {
+                if (failure == "extents")
+                {
+                    devices.ReadExtents = name => name == "A" ? Extent(3) : Extent(2, 16384);
+                }
+                else
+                {
+                    devices.Failure = failure == "missing" ? "probe A" : "state A";
+                }
+            }
+        };
+
+        var error = Assert.Throws<IOException>(() => devices.RemoveDeviceSafe(7));
+        Assert.Contains("volume A", error.Message);
+        _ = Assert.IsType<IOException>(error.InnerException);
+        Assert.DoesNotContain("remove 7", devices.Calls);
+        Assert.Equal("online B", devices.Calls.Last());
+        Assert.Empty(devices.Offline);
+        devices.AssertClosed();
+    }
+
+    [Fact]
+    public void FailedRecoveryPreservesTheLateMountAndTheOnlineError()
+    {
+        var devices = WithUnmountedFirstVolume();
+        devices.Failure = "online B";
+        devices.OnOperation = action =>
+        {
+            if (action == "offline B")
+            {
+                devices.States.Clear();
+            }
+        };
+
+        var errors = Assert.Throws<AggregateException>(() => devices.RemoveDeviceSafe(7));
+        Assert.Collection(errors.InnerExceptions,
+            original => Assert.Contains("Volume A", Assert.IsType<IOException>(original).Message),
+            recovery => Assert.Equal("online B", recovery.GetBaseException().Message));
+        Assert.Equal("B", Assert.Single(devices.Offline));
+        Assert.DoesNotContain("remove 7", devices.Calls);
+        devices.AssertClosed();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ReplacementDuringFinalMountCheckPreventsRemovalAndRecovery(bool reuseNumber)
+    {
+        var devices = WithUnmountedFirstVolume();
+        devices.OnOperation = action =>
+        {
+            if (action == "state A" && devices.Offline.Contains("B"))
+            {
+                if (reuseNumber)
+                {
+                    _ = devices.Table.Submit(() => devices.Disk, default);
+                }
+                else
+                {
+                    devices.Identity = devices.Identity with { Serial = "replacement" };
+                }
+            }
+        };
+
+        var errors = Assert.Throws<AggregateException>(() => devices.RemoveDeviceSafe(7));
+        Assert.Equal(2, errors.InnerExceptions.Count);
+        Assert.Equal("state A", devices.Calls.Last());
+        Assert.Equal("B", Assert.Single(devices.Offline));
+        devices.AssertClosed();
+    }
+
+    [Fact]
+    public void StableUnmountedVolumeGetsOnlyThreeProbesAndNoDataOpen()
+    {
+        var devices = WithUnmountedFirstVolume();
+        devices.RemoveAllDevicesSafe([7]);
+        Assert.Equal([
+            "snapshot", "probe A", "state A",
+            "probe B", "state B", "open B", "filesystem B", "flush B", "lock B",
+            "probe A", "state A", "dismount B", "offline B", "probe A", "state A", "remove 7"
+        ], devices.Calls);
+        devices.AssertClosed();
+    }
+
+    [Fact]
+    public void ConfirmedForceStillOnlyVerifiesMembershipBeforeRemoving()
+    {
+        var devices = new Devices();
+        devices.AddSecondVolume();
+        devices.States["state B"] = RemovalState.Unmounted;
+        var target = devices.BlockRemoval();
+        devices.RetryDeviceRemoval(target, force: true);
+        Assert.Equal(["snapshot", "remove 7"], devices.Calls);
+        devices.AssertClosed();
     }
 
     [Fact]
