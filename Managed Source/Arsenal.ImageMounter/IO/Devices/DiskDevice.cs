@@ -138,6 +138,16 @@ public class DiskDevice : DeviceObject
     }
 
     /// <summary>
+    /// Queries current media on the existing Windows handle without using or updating
+    /// cached properties. The handle remains owned by this device. Open for read
+    /// access to request the disk length. Unsupported optional fields are null.
+    /// </summary>
+    /// <exception cref="IOException">Identification failed or the observations disagree.</exception>
+    /// <exception cref="Win32Exception">The storage stack reported an I/O failure.</exception>
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    public DiskMedia QueryMedia() => DiskMedia.Read(SafeFileHandle, DiskMedia.Control);
+
+    /// <summary>
     /// Retrieves SCSI address for this disk.
     /// </summary>
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
