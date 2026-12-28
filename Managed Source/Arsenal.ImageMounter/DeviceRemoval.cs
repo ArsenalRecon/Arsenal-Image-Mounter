@@ -15,6 +15,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 
 namespace Arsenal.ImageMounter;
@@ -115,12 +116,16 @@ internal enum RemovalState
 
 internal readonly record struct RemovalDisk(SCSI_ADDRESS Address, uint Number, DeviceType Type, string? Serial, bool Writable);
 
+// A strict lookup identifies the child that supplied the path. This is
+// context for one safe attempt, never a substitute for disk identity.
+internal readonly record struct RemovalPath(uint Child, string NtPath);
+
 /// <summary>Coordinates adapter removal while the caller owns the backing service.</summary>
 internal abstract class DeviceRemoval
 {
     protected abstract AdapterAssignments Assignments { get; }
     protected abstract DeviceProperties? Query(uint number);
-    protected abstract RemovalDisk Inspect(uint number);
+    protected abstract RemovalDisk Inspect(uint number, out RemovalPath path);
     protected abstract IReadOnlyDictionary<string, DiskExtent[]> Snapshot(RemovalDisk disk);
     protected abstract SafeFileHandle OpenVolume(string name, FileAccess access);
     protected abstract DiskExtent[] Extents(SafeFileHandle volume);
@@ -138,8 +143,8 @@ internal abstract class DeviceRemoval
 
     private sealed class ChildNotPresentException(string message, Win32Exception error) : IOException(message, error);
 
-    internal static string ResolveDevicePath(uint number, IEnumerable<uint> children,
-                                             Func<uint, (string Path, SCSI_ADDRESS Address)> identify)
+    internal static RemovalPath ResolveDevicePath(uint number, IEnumerable<uint> children,
+                                                  Func<uint, (string Path, SCSI_ADDRESS Address)> identify)
     {
         List<(uint Child, Exception Error)>? failures = null;
         foreach (var child in children)
@@ -149,7 +154,7 @@ internal abstract class DeviceRemoval
                 var (path, address) = identify(child);
                 if (address.DWordDeviceNumber == number)
                 {
-                    return path;
+                    return new(child, path);
                 }
             }
             catch (Exception ex) when (ex is Win32Exception or IOException or UnauthorizedAccessException)
@@ -166,6 +171,11 @@ internal abstract class DeviceRemoval
 
         if (failures is [(var failedChild, var error)])
         {
+            if (error is NativeFileIO.RemovalChildException failure && failure.Child == failedChild)
+            {
+                ExceptionDispatchInfo.Capture(failure).Throw();
+            }
+
             var message = $"Cannot identify child {failedChild} during lookup of device {number:X6}.";
             throw error is Win32Exception { NativeErrorCode: NativeConstants.ERROR_DEV_NOT_EXIST } missing
                 ? new ChildNotPresentException(message, missing)
@@ -179,6 +189,24 @@ internal abstract class DeviceRemoval
     internal sealed class PreparedVolumes : IDisposable
     {
         internal List<(string Name, DiskExtent[] Extents, SafeFileHandle Handle)> Locked { get; } = [];
+
+        private bool rechecked;
+
+        // Shared by all volumes of this attempt. Both observations are from
+        // successful assignment and disk checks on the same adapter.
+        internal bool TryBeginRecheck(RemovalDisk disk, RemovalPath original, RemovalPath beforeFlush,
+                                      NativeFileIO.RemovalChildException failure)
+        {
+            if (rechecked || !failure.Disappeared || string.IsNullOrWhiteSpace(disk.Serial)
+                || original.Child == 0 || string.IsNullOrWhiteSpace(original.NtPath) || beforeFlush != original
+                || failure.Child == 0 || failure.Child == original.Child)
+            {
+                return false;
+            }
+
+            rechecked = true;
+            return true;
+        }
 
         public void Dispose()
         {
@@ -233,7 +261,8 @@ internal abstract class DeviceRemoval
             return ValidateVolumes(disk, Snapshot(disk));
         }
         catch (IOException first) when (assignment is not null && !string.IsNullOrWhiteSpace(disk.Serial)
-            && first is ChildNotPresentException or NativeFileIO.VolumeNotPresentException)
+            && first is ChildNotPresentException or NativeFileIO.VolumeNotPresentException
+                or NativeFileIO.RemovalChildException { ScsiAddressError: NativeConstants.ERROR_DEV_NOT_EXIST })
         {
             // Restart only this read, before opening any preparation handles.
             // Force confirmation and the initial disk lookup cannot enter this path.
@@ -242,9 +271,9 @@ internal abstract class DeviceRemoval
             {
                 var observed = first is NativeFileIO.VolumeNotPresentException volume
                     ? ValidateVolumes(disk, volume.Observed) : null;
-                VerifyDisk(assignment, disk);
+                _ = VerifyDisk(assignment, disk);
                 var current = ValidateVolumes(disk, Snapshot(disk));
-                VerifyDisk(assignment, disk);
+                _ = VerifyDisk(assignment, disk);
                 if ((current.Count == 0) || (observed is not null && !ContainsVolumes(current, observed)))
                 {
                     throw new IOException("Cannot confirm volume membership after incomplete discovery.");
@@ -260,9 +289,35 @@ internal abstract class DeviceRemoval
         }
     }
 
-    internal PreparedVolumes AcquireVolumes(AdapterAssignments.Assignment assignment, RemovalDisk disk, Action verify,
-                                            DeviceRemovalTarget? retry = null)
+    private void RecheckBeforeLock(AdapterAssignments.Assignment assignment, RemovalDisk disk, RemovalPath original,
+                                   SafeFileHandle handle, DiskExtent[] extents, NativeFileIO.RemovalChildException first)
     {
+        var number = assignment.Reply.DeviceNumber;
+        Trace.WriteLine($"Rechecking device {number:X6}, child {original.Child} after flush. {first}");
+        try
+        {
+            // Inspect starts a new strict walk at the adapter. A child number
+            // can be reused, so require the entire identity on both sides.
+            if (!assignment.IsCurrentOnce(Query) || Inspect(number, out var current) != disk
+                || current != original || !assignment.IsCurrentOnce(Query))
+            {
+                throw new IOException($"Device {number:X6} disappeared or changed during the post-flush recheck.");
+            }
+
+            VerifyVolume(handle, extents);
+        }
+        catch (Exception failure)
+        {
+            // Even a missing name on this walk is inconclusive. Keep both
+            // causes without issuing a target for another attempt or force.
+            throw new AggregateException(first, failure);
+        }
+    }
+
+    internal PreparedVolumes AcquireVolumes(AdapterAssignments.Assignment assignment, RemovalDisk disk,
+                                            Func<RemovalPath> verify, DeviceRemovalTarget? retry = null)
+    {
+        var original = verify();
         var prepared = new PreparedVolumes();
         if (!disk.Writable)
         {
@@ -273,6 +328,23 @@ internal abstract class DeviceRemoval
         {
             var names = ReadVolumes(disk, assignment);
             retry?.VerifyVolumes(names);
+
+            void VerifyBeforeLock(RemovalPath beforeFlush, SafeFileHandle handle, DiskExtent[] extents)
+            {
+                try
+                {
+                    _ = verify();
+                }
+                catch (NativeFileIO.RemovalChildException failure)
+                    when (prepared.TryBeginRecheck(disk, original, beforeFlush, failure))
+                {
+                    RecheckBeforeLock(assignment, disk, original, handle, extents, failure);
+                    return;
+                }
+
+                VerifyVolume(handle, extents);
+            }
+
             foreach (var entry in names)
             {
                 var name = entry.Key;
@@ -281,7 +353,7 @@ internal abstract class DeviceRemoval
 
                 try
                 {
-                    verify();
+                    _ = verify();
                     using (var probe = OpenVolume(name, 0))
                     {
                         VerifyVolume(probe, entry.Value);
@@ -291,7 +363,7 @@ internal abstract class DeviceRemoval
                         }
                     }
 
-                    verify();
+                    _ = verify();
                     var handle = OpenVolume(name, FileAccess.ReadWrite);
                     try
                     {
@@ -301,11 +373,10 @@ internal abstract class DeviceRemoval
                             continue;
                         }
 
-                        verify();
+                        var beforeFlush = verify();
                         VerifyVolume(handle, entry.Value);
                         Flush(handle);
-                        verify();
-                        VerifyVolume(handle, entry.Value);
+                        VerifyBeforeLock(beforeFlush, handle, entry.Value);
                         try
                         {
                             Lock(handle);
@@ -362,7 +433,7 @@ internal abstract class DeviceRemoval
             {
                 if (Assignments.Capture(number, Query) is { } assignment)
                 {
-                    targets.Add((assignment, Inspect(number)));
+                    targets.Add((assignment, Inspect(number, out _)));
                 }
             }
             catch (Exception ex)
@@ -397,17 +468,19 @@ internal abstract class DeviceRemoval
         }
         else if (assignment.IsCurrent(Query))
         {
-            RemoveSafely(assignment, Inspect(assignment.Reply.DeviceNumber));
+            RemoveSafely(assignment, Inspect(assignment.Reply.DeviceNumber, out _));
         }
     }
 
-    private void VerifyDisk(AdapterAssignments.Assignment assignment, RemovalDisk disk)
+    private RemovalPath VerifyDisk(AdapterAssignments.Assignment assignment, RemovalDisk disk)
     {
         var number = assignment.Reply.DeviceNumber;
-        if (!assignment.IsCurrent(Query) || Inspect(number) != disk)
+        if (!assignment.IsCurrent(Query) || Inspect(number, out var path) != disk)
         {
             throw new IOException($"Device {number:X6} disappeared or changed during removal.");
         }
+
+        return path;
     }
 
     internal void RetryDeviceRemoval(DeviceRemovalTarget target, bool force)
@@ -426,9 +499,9 @@ internal abstract class DeviceRemoval
 
         // Force skips locking and dismounting, but a decision made before the
         // confirmation dialog cannot authorize removing a different disk.
-        VerifyDisk(target.Assignment, target.Disk);
+        _ = VerifyDisk(target.Assignment, target.Disk);
         target.VerifyVolumes(ReadVolumes(target.Disk));
-        VerifyDisk(target.Assignment, target.Disk);
+        _ = VerifyDisk(target.Assignment, target.Disk);
         target.Assignment.RemoveVerified(Query, Remove);
     }
 
@@ -436,14 +509,14 @@ internal abstract class DeviceRemoval
     {
         var number = assignment.Reply.DeviceNumber;
         var ownershipConfirmed = false;
-        void Verify()
+        RemovalPath Verify()
         {
             ownershipConfirmed = false;
-            VerifyDisk(assignment, disk);
+            var path = VerifyDisk(assignment, disk);
             ownershipConfirmed = true;
+            return path;
         }
 
-        Verify();
         var prepared = AcquireVolumes(assignment, disk, Verify, retry);
         var offlineCount = 0;
         try
@@ -452,7 +525,7 @@ internal abstract class DeviceRemoval
             {
                 foreach (var volume in prepared.Locked)
                 {
-                    Verify();
+                    _ = Verify();
                     VerifyVolume(volume.Handle, volume.Extents);
                     try
                     {
@@ -466,7 +539,7 @@ internal abstract class DeviceRemoval
 
                 foreach (var volume in prepared.Locked)
                 {
-                    Verify();
+                    _ = Verify();
                     VerifyVolume(volume.Handle, volume.Extents);
                     try
                     {
@@ -482,7 +555,7 @@ internal abstract class DeviceRemoval
 
             // Serialize the final generation check and the one remove request.
             // The driver has no cross-process compare-and-remove.
-            Verify();
+            _ = Verify();
             ownershipConfirmed = false;
             assignment.RemoveVerified(Query, target =>
             {
@@ -504,7 +577,7 @@ internal abstract class DeviceRemoval
 
                 try
                 {
-                    Verify();
+                    _ = Verify();
                     using (var probe = OpenVolume(volume.Name, 0))
                     {
                         VerifyVolume(probe, volume.Extents);
@@ -514,10 +587,10 @@ internal abstract class DeviceRemoval
                         }
                     }
 
-                    Verify();
+                    _ = Verify();
                     using var handle = OpenVolume(volume.Name, FileAccess.ReadWrite);
                     VerifyVolume(handle, volume.Extents);
-                    Verify();
+                    _ = Verify();
                     SetOffline(handle, false);
                 }
                 catch (Exception recovery)

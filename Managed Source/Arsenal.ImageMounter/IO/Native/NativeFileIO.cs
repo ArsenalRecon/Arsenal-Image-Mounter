@@ -5240,7 +5240,6 @@ Currently, the following application has files open on this volume:
             rc = UnsafeNativeMethods.CM_Get_Sibling(out child, child, 0U);
         }
 
-        const uint CR_NO_SUCH_DEVNODE = 0x0D;
         if (throwOnError && rc != CR_NO_SUCH_DEVNODE)
         {
             throw new IOException($"Cannot enumerate children of device {devInst}. CONFIGRET=0x{rc:X}.");
@@ -5263,16 +5262,52 @@ Currently, the following application has files open on this volume:
     public static string? GetPhysicalDeviceObjectNtPath(uint devInst)
         => GetPhysicalDeviceObjectNtPath(devInst, out _);
 
+    private const uint CR_NO_SUCH_DEVNODE = 0x0D;
+
+    // CONFIGRET and Win32 are different error domains. An open failure also
+    // must not be mistaken for an error returned by IOCTL_SCSI_GET_ADDRESS.
+    internal sealed class RemovalChildException : IOException
+    {
+        internal uint Child { get; }
+        internal uint? PhysicalDeviceObjectStatus { get; }
+        internal int? ScsiAddressError { get; }
+
+        internal bool Disappeared => PhysicalDeviceObjectStatus == CR_NO_SUCH_DEVNODE
+            || ScsiAddressError == NativeConstants.ERROR_DEV_NOT_EXIST;
+
+        internal RemovalChildException(uint child, uint status)
+            : base($"Cannot resolve the physical device object for child {child}. CONFIGRET=0x{status:X}.")
+        {
+            Child = child;
+            PhysicalDeviceObjectStatus = status;
+        }
+
+        internal RemovalChildException(uint child, Win32Exception error)
+            : base($"Cannot query the SCSI address of child {child}.", error)
+        {
+            Child = child;
+            ScsiAddressError = error.NativeErrorCode;
+        }
+    }
+
+    internal delegate SCSI_ADDRESS? ReadScsiAddress(string path, out int error);
+
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     internal static (string Path, SCSI_ADDRESS Address) QueryRemovalDevice(uint devInst)
     {
         var path = GetPhysicalDeviceObjectNtPath(devInst, out var status);
-        if (path is null || string.IsNullOrWhiteSpace(path))
+        return QueryRemovalDevice(devInst, path, status, QueryScsiAddress);
+    }
+
+    internal static (string Path, SCSI_ADDRESS Address) QueryRemovalDevice(uint devInst, string? path, uint status,
+                                                                         ReadScsiAddress readAddress)
+    {
+        if (status != 0 || path is null || string.IsNullOrWhiteSpace(path))
         {
-            throw new IOException($"Cannot resolve the physical device object for {devInst}. CONFIGRET=0x{status:X}.");
+            throw new RemovalChildException(devInst, status);
         }
 
-        var address = QueryScsiAddress(path, out var error) ?? throw new Win32Exception(error);
+        var address = readAddress(path, out var error) ?? throw new RemovalChildException(devInst, new Win32Exception(error));
         return (path, address);
     }
 

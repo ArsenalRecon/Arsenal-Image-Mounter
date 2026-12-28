@@ -250,6 +250,16 @@ internal sealed class AdapterAssignments
 
         internal bool IsCurrent(Func<uint, DeviceProperties?> query) => Decide(query, null);
 
+        // A post-flush recheck may only use a complete, immediate reply.
+        // Never hold the generation lock while walking the device tree.
+        internal bool IsCurrentOnce(Func<uint, DeviceProperties?> query)
+        {
+            lock (owner.current)
+            {
+                return Matches(query) ?? throw IncompleteResponse(1);
+            }
+        }
+
         // A null match means listed but not ready. Release both scopes before a new decision.
         private bool Decide(Func<uint, DeviceProperties?> query, Action? change, CancellationToken token = default,
                             DeviceAttachment? attachment = null, Action<TimeSpan, CancellationToken>? pause = null)
