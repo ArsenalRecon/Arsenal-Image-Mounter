@@ -10,8 +10,10 @@
 using Arsenal.ImageMounter.Devio.Server.GenericProviders;
 using Arsenal.ImageMounter.Devio.Server.Services;
 using Arsenal.ImageMounter.IO.Native;
+using Microsoft.Win32.SafeHandles;
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -21,6 +23,99 @@ namespace Arsenal.ImageMounter.Tests;
 
 public sealed class AttachmentTests
 {
+    [Theory]
+    [InlineData(0, 8, DeviceType.Disk, 0x105, true)]
+    [InlineData(0, 8, DeviceType.Disk, 0x24, true)]
+    [InlineData(0, 8, DeviceType.Disk, 0x20020, false)]
+    [InlineData(0, 8, DeviceType.Disk, 0x101, false)]
+    [InlineData(0, 8, DeviceType.CdRom, 0x105, false)]
+    [InlineData(-1, 8, DeviceType.Disk, 0x105, false)]
+    [InlineData(0x103, 8, DeviceType.Disk, 0x105, false)]
+    [InlineData(0, 7, DeviceType.Disk, 0x105, false)]
+    [InlineData(0, 9, DeviceType.Disk, 0x105, false)]
+    public void FloppyRequiresCompleteDeviceInformation(int status, int length, DeviceType type, int flags, bool expected)
+    {
+        Assert.Equal(expected, NativeFileIO.IsFloppyDisk(status, length, type, flags));
+    }
+
+    [Fact]
+    public void FloppyQueryLeavesBorrowedHandleOpen()
+    {
+        using var file = File.OpenRead(typeof(AttachmentTests).Assembly.Location);
+        Assert.False(NativeFileIO.IsFloppyDisk(file.SafeFileHandle));
+        Assert.False(file.SafeFileHandle.IsClosed);
+        Assert.Equal('M', file.ReadByte());
+    }
+
+    [Fact]
+    public void StrictSnapshotKeepsAllExtentsWithFloppyBeforeOrAfterMatch()
+    {
+        var reply = new byte[56];
+        reply[0] = 2;
+        reply[8] = 1;
+        reply[32] = 2;
+        var extents = NativeFileIO.ParseVolumeExtents(reply);
+        var probes = 0;
+
+        DiskExtent[]? Query(string name)
+        {
+            using var handle = new SafeFileHandle(new IntPtr(1), ownsHandle: false);
+            return NativeFileIO.GetSnapshotExtents(handle, name == "optical" ? DeviceType.CdRom : null,
+                _ => name switch
+                {
+                    "spanned" => extents,
+                    "floppy" => throw new Win32Exception(NativeConstants.ERROR_INVALID_FUNCTION),
+                    _ => throw new InvalidOperationException("Unexpected extent query.")
+                },
+                h =>
+                {
+                    probes++;
+                    return h == handle && !h.IsClosed && name == "floppy";
+                });
+        }
+
+        var first = NativeFileIO.CollectDiskVolumes(2, ["floppy", "optical", "spanned"], Query, default);
+        var second = NativeFileIO.CollectDiskVolumes(2, ["spanned", "optical", "floppy"], Query, default);
+        Assert.Same(extents, Assert.Single(first).Value);
+        Assert.Same(extents, Assert.Single(second).Value);
+        Assert.Equal(2, probes);
+    }
+
+    [Fact]
+    public void FloppyFallbackPreservesOtherDiscoveryFailures()
+    {
+        using var handle = new SafeFileHandle(new IntPtr(1), ownsHandle: false);
+        var probes = 0;
+        foreach (var failure in new Exception[]
+        {
+            new Win32Exception(NativeConstants.ERROR_ACCESS_DENIED),
+            new Win32Exception(NativeConstants.ERROR_NO_SUCH_DEVICE),
+            new InvalidDataException(),
+            new OperationCanceledException()
+        })
+        {
+            var error = Record.Exception(() => NativeFileIO.GetSnapshotExtents(handle, DeviceType.Disk,
+                _ => throw failure, _ =>
+                {
+                    probes++;
+                    return true;
+                }));
+            Assert.Same(failure, error);
+        }
+
+        Assert.Equal(0, probes);
+    }
+
+    [Fact]
+    public void FailedFloppyQueryPreservesExtentError()
+    {
+        using var handle = new SafeFileHandle(new IntPtr(1), ownsHandle: false);
+        var failure = new Win32Exception(NativeConstants.ERROR_INVALID_FUNCTION);
+        var error = Assert.Throws<Win32Exception>(() => NativeFileIO.GetSnapshotExtents(handle, null,
+            _ => throw failure, _ => throw new IOException("Device query failed.")));
+        Assert.Same(failure, error);
+    }
+
     [Fact]
     public void StrictSnapshotRejectsPartialDiscovery()
     {

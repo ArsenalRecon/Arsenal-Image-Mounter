@@ -48,6 +48,7 @@ public sealed class RemovalTests
         internal Dictionary<string, RemovalState> States { get; } = [];
         internal Dictionary<SafeFileHandle, string> Handles { get; } = [];
         internal Func<string, DiskExtent[]> ReadExtents { get; set; } = _ => Extent();
+        internal Func<IReadOnlyDictionary<string, DiskExtent[]>>? Discover { get; set; }
 
         internal int Queries { get; private set; }
 
@@ -77,7 +78,7 @@ public sealed class RemovalTests
         {
             Assert.Equal(Identity, disk);
             Record("snapshot");
-            return Volumes;
+            return Discover?.Invoke() ?? Volumes;
         }
 
         protected override void Remove(uint number)
@@ -880,6 +881,36 @@ public sealed class RemovalTests
         Assert.Equal(operation == "remove 7" ? "online A" : operation, devices.Calls.Last());
         Assert.Empty(devices.Offline);
         devices.AssertClosed();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void UnsupportedExtentsAllowRemovalOnlyForConfirmedFloppy(bool confirmed)
+    {
+        var devices = new Devices();
+        var failure = new Win32Exception(NativeConstants.ERROR_INVALID_FUNCTION);
+        using var floppy = new SafeFileHandle(new IntPtr(42), ownsHandle: false);
+        devices.Discover = () => NativeFileIO.CollectDiskVolumes(2, [@"A\", "other"],
+            name => name == "other"
+                ? NativeFileIO.GetSnapshotExtents(floppy, null, _ => throw failure, _ => confirmed)
+                : devices.Volumes[name], default);
+
+        if (confirmed)
+        {
+            devices.RemoveDeviceSafe(7);
+            Assert.Equal(["snapshot", "probe A", "state A", "open A", "filesystem A",
+                          "flush A", "lock A", "dismount A", "offline A", "remove 7"], devices.Calls);
+            devices.AssertClosed();
+        }
+        else
+        {
+            var error = Assert.Throws<IOException>(() => devices.RemoveDeviceSafe(7));
+            Assert.Contains("other", error.Message);
+            Assert.Same(failure, error.InnerException);
+            Assert.Equal(["snapshot"], devices.Calls);
+            Assert.Empty(devices.Handles);
+        }
     }
 
     private static void FailChildLookup(Exception error)

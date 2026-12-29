@@ -2296,17 +2296,31 @@ Currently, the following application has files open on this volume:
     }
 
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
-    public static DeviceType? GetDeviceType(SafeFileHandle handle)
+    private static int QueryDeviceInformation(SafeFileHandle handle, out IoStatusBlock io, out FILE_FS_DEVICE_INFORMATION information)
     {
-        FILE_FS_DEVICE_INFORMATION device_information = default;
+        information = default;
+        return UnsafeNativeMethods.NtQueryVolumeInformationFile(handle, out io,
+            out Unsafe.As<FILE_FS_DEVICE_INFORMATION, byte>(ref information), Unsafe.SizeOf<FILE_FS_DEVICE_INFORMATION>(),
+            FsInformationClass.FileFsDeviceInformation);
+    }
 
-        var status = UnsafeNativeMethods.NtQueryVolumeInformationFile(handle,
-                                                                      out _,
-                                                                      out Unsafe.As<FILE_FS_DEVICE_INFORMATION, byte>(ref device_information),
-                                                                      Unsafe.SizeOf<FILE_FS_DEVICE_INFORMATION>(),
-                                                                      FsInformationClass.FileFsDeviceInformation);
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    public static DeviceType? GetDeviceType(SafeFileHandle handle)
+        => QueryDeviceInformation(handle, out _, out var information) >= 0 ? information.DeviceType : null;
 
-        return status >= 0 ? device_information.DeviceType : null;
+    /// <summary>Checks for a confirmed floppy device using the caller's open volume handle.</summary>
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    internal static bool IsFloppyDisk(SafeFileHandle volume)
+    {
+        var status = QueryDeviceInformation(volume, out var io, out var information);
+        return IsFloppyDisk(status, io.Information, information.DeviceType, information.Characteristics);
+    }
+
+    internal static bool IsFloppyDisk(int status, nint bytesReturned, DeviceType type, int characteristics)
+    {
+        const int fileFloppyDiskette = 0x04;
+        return status == 0 && bytesReturned == Unsafe.SizeOf<FILE_FS_DEVICE_INFORMATION>()
+            && type == DeviceType.Disk && (characteristics & fileFloppyDiskette) != 0;
     }
 
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
@@ -3084,10 +3098,7 @@ Currently, the following application has files open on this volume:
 
         // Use the storage handle opened for attributes only. A data open can
         // mount an inactive file system just to find out whether it is mounted.
-        FILE_FS_DEVICE_INFORMATION information = default;
-        var status = UnsafeNativeMethods.NtQueryVolumeInformationFile(volume, out var io,
-            out Unsafe.As<FILE_FS_DEVICE_INFORMATION, byte>(ref information), Unsafe.SizeOf<FILE_FS_DEVICE_INFORMATION>(),
-            FsInformationClass.FileFsDeviceInformation);
+        var status = QueryDeviceInformation(volume, out var io, out var information);
         if (status < 0)
         {
             throw GetExceptionForNtStatus(status);
@@ -4744,10 +4755,29 @@ Currently, the following application has files open on this volume:
         => CollectDiskVolumes(diskNumber, VolumeEnumerator.Volumes, name =>
         {
             using var volume = new DiskDevice(name.TrimEnd('\\'), 0);
-            return volume.StorageDeviceNumber?.DeviceType == DeviceType.CdRom
-                ? null
-                : GetVerifiedVolumeExtents(volume.SafeFileHandle);
+            return GetSnapshotExtents(volume.SafeFileHandle, volume.StorageDeviceNumber?.DeviceType,
+                                      GetVerifiedVolumeExtents, IsFloppyDisk);
         }, token);
+
+    internal static DiskExtent[]? GetSnapshotExtents(SafeFileHandle volume, DeviceType? type,
+        Func<SafeFileHandle, DiskExtent[]> readExtents, Func<SafeFileHandle, bool> isFloppy)
+    {
+        if (type == DeviceType.CdRom)
+        {
+            return null;
+        }
+
+        try
+        {
+            return readExtents(volume);
+        }
+        // A floppy can reject both storage number and extent queries. Require
+        // independent evidence on this handle before excluding it from discovery.
+        catch (Win32Exception ex) when (ex.NativeErrorCode == NativeConstants.ERROR_INVALID_FUNCTION && isFloppy(volume))
+        {
+            return null;
+        }
+    }
 
     /// <summary>Reads all reported volume extents, rejecting incomplete or empty device replies.</summary>
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
