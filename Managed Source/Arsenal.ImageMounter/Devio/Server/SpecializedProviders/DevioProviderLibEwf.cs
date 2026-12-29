@@ -812,14 +812,19 @@ public partial class DevioProviderLibEwf : DevioProviderUnmanagedBase
 
     protected override void Dispose(bool disposing)
     {
-        Finishing?.Invoke(this, EventArgs.Empty);
-
-        if (disposing && SafeHandle is not null)
+        try
         {
-            SafeHandle.Dispose();
+            Finishing?.Invoke(this, EventArgs.Empty);
         }
+        finally
+        {
+            if (disposing)
+            {
+                SafeHandle?.Dispose();
+            }
 
-        base.Dispose(disposing);
+            base.Dispose(disposing);
+        }
     }
 
     public override uint SectorSize { get; }
