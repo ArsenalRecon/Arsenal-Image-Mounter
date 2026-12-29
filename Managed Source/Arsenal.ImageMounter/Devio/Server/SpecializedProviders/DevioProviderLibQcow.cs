@@ -470,14 +470,17 @@ public partial class DevioProviderLibQcow : DevioProviderUnmanagedBase
 
     protected override void Dispose(bool disposing)
     {
-        Finishing?.Invoke(this, EventArgs.Empty);
-
-        if (disposing && SafeHandle is not null)
+        if (!disposing)
         {
-            SafeHandle.Dispose();
+            // The safe handle has its own finalizer. Never run Finishing there.
+            base.Dispose(false);
+            return;
         }
 
-        base.Dispose(disposing);
+        ProviderCleanup.Run(
+            () => Finishing?.Invoke(this, EventArgs.Empty),
+            () => SafeHandle?.Dispose(),
+            () => base.Dispose(true));
     }
 
     public override int Write(nint buffer, int bufferoffset, int count, long fileoffset)

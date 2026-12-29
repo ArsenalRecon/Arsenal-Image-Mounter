@@ -104,10 +104,5 @@ public class DebugProvider : DevioProviderUnmanagedBase
         => BaseProvider.SharedKeys(Request, out Response, out Keys);
 
     protected override void OnDisposed(EventArgs e)
-    {
-        BaseProvider.Dispose();
-        DebugCompareStream.Close();
-
-        base.OnDisposed(e);
-    }
+        => ProviderCleanup.Run(BaseProvider.Dispose, DebugCompareStream.Close, () => base.OnDisposed(e));
 }
