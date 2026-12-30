@@ -9,6 +9,7 @@
 
 using Arsenal.ImageMounter.Devio.Server.GenericProviders;
 using Arsenal.ImageMounter.Devio.Server.Services;
+using Arsenal.ImageMounter.IO.Devices;
 using Arsenal.ImageMounter.IO.Native;
 using Microsoft.Win32.SafeHandles;
 using System;
@@ -45,6 +46,29 @@ public sealed class AttachmentTests
         Assert.False(NativeFileIO.IsFloppyDisk(file.SafeFileHandle));
         Assert.False(file.SafeFileHandle.IsClosed);
         Assert.Equal('M', file.ReadByte());
+    }
+
+    [Fact]
+    public void DiscoveryReturnsVerifiedExtentsAndLeavesTheVolumeOpen()
+    {
+        var name = Assert.IsType<string>(NativeFileIO.SystemVolume);
+        using var volume = new DiskDevice(name.TrimEnd('\\'), 0);
+        var handle = volume.SafeFileHandle;
+        var expected = NativeFileIO.GetVerifiedVolumeExtents(handle);
+
+        Assert.Equal(expected, volume.GetVolumeExtentsForDiscovery());
+        Assert.False(handle.IsClosed);
+        Assert.Equal(expected, NativeFileIO.GetVerifiedVolumeExtents(handle));
+    }
+
+    [Fact]
+    public void DiscoveryRejectsIncompleteExtentsEvenWithoutAStorageNumber()
+    {
+        using var handle = new SafeFileHandle(new IntPtr(1), ownsHandle: false);
+        var reply = new byte[32];
+        reply[0] = 2;
+        Assert.Throws<InvalidDataException>(() => NativeFileIO.GetSnapshotExtents(handle, null,
+            _ => NativeFileIO.ParseVolumeExtents(reply), _ => true));
     }
 
     [Fact]

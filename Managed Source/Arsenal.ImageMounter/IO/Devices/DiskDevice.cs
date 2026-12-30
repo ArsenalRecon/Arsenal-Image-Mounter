@@ -223,6 +223,22 @@ public class DiskDevice : DeviceObject
     public DiskExtent[] GetVolumeDiskExtents()
         => NativeFileIO.GetVolumeDiskExtents(SafeFileHandle);
 
+    /// <summary>Queries all disk extents of this open volume during volume discovery.</summary>
+    /// <returns>
+    /// All verified extents, including those on other disks, or <see langword="null"/> for a CD-ROM
+    /// or a confirmed floppy disk whose extent query returned ERROR_INVALID_FUNCTION.
+    /// </returns>
+    /// <remarks>
+    /// Uses the existing handle and leaves it open. For a volume already selected or locked,
+    /// use <see cref="NativeFileIO.GetVerifiedVolumeExtents"/> to require a complete extent list.
+    /// </remarks>
+    /// <exception cref="Win32Exception">The extent query failed for a volume that could not be excluded.</exception>
+    /// <exception cref="InvalidDataException">The extent response was empty or incomplete.</exception>
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    public DiskExtent[]? GetVolumeExtentsForDiscovery()
+        => NativeFileIO.GetSnapshotExtents(SafeFileHandle, StorageDeviceNumber?.DeviceType,
+                                           NativeFileIO.GetVerifiedVolumeExtents, NativeFileIO.IsFloppyDisk);
+
     /// <summary>
     /// Gets or sets disk signature stored in boot record.
     /// </summary>

@@ -4755,8 +4755,7 @@ Currently, the following application has files open on this volume:
         => CollectDiskVolumes(diskNumber, VolumeEnumerator.Volumes, name =>
         {
             using var volume = new DiskDevice(name.TrimEnd('\\'), 0);
-            return GetSnapshotExtents(volume.SafeFileHandle, volume.StorageDeviceNumber?.DeviceType,
-                                      GetVerifiedVolumeExtents, IsFloppyDisk);
+            return volume.GetVolumeExtentsForDiscovery();
         }, token);
 
     internal static DiskExtent[]? GetSnapshotExtents(SafeFileHandle volume, DeviceType? type,
