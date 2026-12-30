@@ -916,7 +916,7 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
 
     private static IDevioProvider GetProviderLibQcow(string Imagefile, FileAccess DiskAccess, uint sectorSize)
     {
-        byte flags = 0;
+        var flags = 0;
 
         if (DiskAccess.HasFlag(FileAccess.Read))
         {
@@ -960,19 +960,19 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
 
     private static IDevioProvider GetProviderLibEwf(string Imagefile, FileAccess DiskAccess, uint? sectorSize)
     {
-        byte Flags = 0;
+        var flags = 0;
 
         if (DiskAccess.HasFlag(FileAccess.Read))
         {
-            Flags |= DevioProviderLibEwf.AccessFlagsRead;
+            flags |= DevioProviderLibEwf.AccessFlagsRead;
         }
 
         if (DiskAccess.HasFlag(FileAccess.Write))
         {
-            Flags |= DevioProviderLibEwf.AccessFlagsWrite;
+            flags |= DevioProviderLibEwf.AccessFlagsWrite;
         }
 
-        return new DevioProviderLibEwf(Imagefile, Flags, sectorSize);
+        return new DevioProviderLibEwf(Imagefile, flags, sectorSize);
     }
 
     /// <summary>

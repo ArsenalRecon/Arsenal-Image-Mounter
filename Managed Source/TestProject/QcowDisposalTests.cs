@@ -162,10 +162,44 @@ public sealed class QcowDisposalTests : IDisposable
     }
 
     [Fact]
+    public void HeldReferenceDefersReleaseUntilLastUse()
+    {
+        using var provider = OpenImage();
+        var original = File.ReadAllBytes(path);
+        var handle = provider.SafeHandle;
+        var held = false;
+        try
+        {
+            handle.DangerousAddRef(ref held);
+            provider.Dispose();
+            Assert.False(handle.IsClosed);
+            if (OperatingSystem.IsWindows())
+            {
+                Assert.Throws<IOException>(() => File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None));
+            }
+        }
+        finally
+        {
+            if (held)
+            {
+                handle.DangerousRelease();
+            }
+        }
+
+        Assert.True(handle.IsClosed);
+        using var exclusive = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None);
+        var actual = new byte[exclusive.Length];
+        exclusive.ReadExactly(actual);
+        Assert.Equal(original, actual);
+    }
+
+    [Fact]
     public void InvalidImageReleasesFile()
     {
         File.WriteAllBytes(path, new byte[4096]);
-        Assert.Throws<IOException>(() => new DevioProviderLibQcow(path, DevioProviderLibQcow.AccessFlagsRead));
+        var failure = Assert.Throws<IOException>(() => new DevioProviderLibQcow(path, DevioProviderLibQcow.AccessFlagsRead));
+        Assert.Contains("Error opening image", failure.Message);
+        Assert.Null(failure.Data["ProviderCleanup"]);
         using var exclusive = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None);
     }
 }

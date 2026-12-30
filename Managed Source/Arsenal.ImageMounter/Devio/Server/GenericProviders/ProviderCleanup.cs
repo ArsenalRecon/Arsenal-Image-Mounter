@@ -18,7 +18,7 @@ namespace Arsenal.ImageMounter.Devio.Server.GenericProviders;
 /// </summary>
 internal static class ProviderCleanup
 {
-    internal static void Run(Action first, Action release, Action notify)
+    internal static void Run(Action first, Action release, Action? notify = null)
     {
         List<Exception>? errors = null;
 
@@ -36,7 +36,10 @@ internal static class ProviderCleanup
 
         Attempt(first);
         Attempt(release);
-        Attempt(notify);
+        if (notify is not null)
+        {
+            Attempt(notify);
+        }
 
         if (errors is null)
         {
@@ -46,21 +49,27 @@ internal static class ProviderCleanup
         var primary = errors[0];
         if (errors.Count > 1)
         {
-            // Keep the original exception type and stack for the caller.
-            if (primary.Data.IsReadOnly)
-            {
-                throw new AggregateException(errors);
-            }
-
             errors.RemoveAt(0);
-            if (primary.Data["ProviderCleanup"] is AggregateException previous)
-            {
-                errors.InsertRange(0, previous.InnerExceptions);
-            }
-
-            primary.Data["ProviderCleanup"] = new AggregateException(errors);
+            Attach(primary, errors);
         }
 
         ExceptionDispatchInfo.Capture(primary).Throw();
+    }
+
+    internal static void Attach(Exception primary, List<Exception> errors)
+    {
+        // Keep the original exception type and stack for the caller.
+        if (primary.Data.IsReadOnly)
+        {
+            errors.Insert(0, primary);
+            throw new AggregateException(errors);
+        }
+
+        if (primary.Data["ProviderCleanup"] is AggregateException previous)
+        {
+            errors.InsertRange(0, previous.InnerExceptions);
+        }
+
+        primary.Data["ProviderCleanup"] = new AggregateException(errors);
     }
 }
