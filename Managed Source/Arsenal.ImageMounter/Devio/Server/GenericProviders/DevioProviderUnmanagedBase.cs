@@ -177,7 +177,7 @@ public abstract class DevioProviderUnmanagedBase : IDevioProvider
         => throw new NotImplementedException();
 
     private readonly TaskCompletionSource<bool> disposal = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly AsyncLocal<bool> inDisposal = new();
+    private readonly AsyncLocal<bool?> inDisposal = new();
     private int disposalStarted;
 
     /// <summary>
@@ -208,7 +208,7 @@ public abstract class DevioProviderUnmanagedBase : IDevioProvider
         // either entry point and must not wait for its own callback to return.
         if (Interlocked.Exchange(ref disposalStarted, 1) != 0)
         {
-            return inDisposal.Value && !disposal.Task.IsCompleted ? Task.CompletedTask : disposal.Task;
+            return inDisposal.Value == true && !disposal.Task.IsCompleted ? Task.CompletedTask : disposal.Task;
         }
 
         inDisposal.Value = true;
@@ -224,7 +224,8 @@ public abstract class DevioProviderUnmanagedBase : IDevioProvider
         }
         finally
         {
-            inDisposal.Value = false;
+            // A non-null value, even false, keeps this provider's key in the caller's execution context.
+            inDisposal.Value = null;
         }
 
         return disposal.Task;

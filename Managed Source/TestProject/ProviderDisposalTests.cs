@@ -152,22 +152,27 @@ public sealed class ProviderDisposalTests
     public async Task DisposalCallbacksCanReenterBothPaths()
     {
         var provider = new TestProvider();
+        var inner = new TestProvider();
         var callbacks = 0;
         void Reenter(object? sender, EventArgs e)
         {
-            if (++callbacks <= 2)
+            if (++callbacks == 1)
             {
-                provider.Dispose();
-                Assert.True(provider.DisposeAsync().IsCompletedSuccessfully);
+                inner.Dispose();
             }
+
+            Assert.True(provider.DisposeAsync().IsCompletedSuccessfully);
+            provider.Dispose();
         }
 
+        inner.Disposing += Reenter;
         provider.Disposing += Reenter;
         provider.Disposed += Reenter;
         var disposal = Task.Run(provider.Dispose);
         Assert.Same(disposal, await Task.WhenAny(disposal, Task.Delay(5000)));
         await disposal;
-        Assert.Equal(2, callbacks);
+        Assert.Equal(3, callbacks);
+        AssertReleased(inner);
         AssertReleased(provider);
     }
 
@@ -179,6 +184,7 @@ public sealed class ProviderDisposalTests
         var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var resume = new ManualResetEventSlim();
         var error = new IOException("Disposal failed");
+        var secondary = new IOException("Release failed");
         var provider = new TestProvider();
         var service = new DevioNoneService(provider, ownsProvider: true);
         provider.Disposing += (_, _) =>
@@ -187,15 +193,18 @@ public sealed class ProviderDisposalTests
             Assert.True(resume.Wait(10000));
             if (fail)
             {
-                throw error;
+                ProviderCleanup.Run(() => throw error, () => throw secondary);
             }
         };
 
         var first = Task.Run(provider.Dispose);
         Task second;
+        Task observer;
         try
         {
             Assert.Same(entered.Task, await Task.WhenAny(entered.Task, Task.Delay(5000)));
+            observer = provider.DisposeAsync().AsTask();
+            Assert.False(observer.IsCompleted);
             second = service.DisposeAsync().AsTask();
             Assert.False(second.IsCompleted);
             Assert.False(service.IsDisposed);
@@ -205,17 +214,24 @@ public sealed class ProviderDisposalTests
             resume.Set();
         }
 
-        var both = Task.WhenAll(first, second);
-        Assert.Same(both, await Task.WhenAny(both, Task.Delay(5000)));
+        var all = Task.WhenAll(first, observer, second);
+        Assert.Same(all, await Task.WhenAny(all, Task.Delay(5000)));
         if (fail)
         {
-            Assert.Same(error, await Assert.ThrowsAsync<IOException>(() => both));
+            Assert.Same(error, await Assert.ThrowsAsync<IOException>(() => all));
             Assert.Same(error, await Assert.ThrowsAsync<IOException>(() => first));
+            Assert.Same(error, await Assert.ThrowsAsync<IOException>(() => observer));
             Assert.Same(error, await Assert.ThrowsAsync<IOException>(() => second));
+            Assert.Same(error, Assert.Throws<IOException>(provider.Dispose));
+            Assert.Same(error, await Assert.ThrowsAsync<IOException>(() => provider.DisposeAsync().AsTask()));
+            var cleanup = Assert.IsType<AggregateException>(error.Data["ProviderCleanup"]);
+            Assert.Same(secondary, Assert.Single(cleanup.InnerExceptions));
         }
         else
         {
-            await both;
+            await all;
+            provider.Dispose();
+            await provider.DisposeAsync();
         }
 
         Assert.True(service.IsDisposed);
