@@ -55,6 +55,8 @@ public sealed class DeviceProperties
         WriteOverlayImageFile = writeOverlayImageFile;
     }
 
+    internal DeviceProperties Snapshot() => (DeviceProperties)MemberwiseClone();
+
     /// <summary>Device number of virtual disk.</summary>
     public uint DeviceNumber { get; }
 

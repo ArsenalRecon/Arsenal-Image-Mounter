@@ -475,20 +475,10 @@ public class ScsiAdapter : DeviceObject
                                (DeviceFlags)reply.Flags, Filename, WriteOverlayFilename);
                 }
 
-                DeviceProperties Create(Action? before)
-                {
-                    assignment = table.Submit(SubmitNative, token, before);
-                    return assignment.Reply;
-                }
-
-                if (attachment is null)
-                {
-                    Flags = Create(null).Flags;
-                }
-                else
-                {
-                    Flags = attachment.Submit(Create, ref DeviceNumber, token);
-                }
+                assignment = attachment is null
+                    ? table.Submit(SubmitNative, token)
+                    : attachment.Submit(table, SubmitNative, ref DeviceNumber, token);
+                Flags = assignment.Reply.Flags;
             }
             finally
             {
@@ -703,6 +693,24 @@ public class ScsiAdapter : DeviceObject
     /// <exception cref="DeviceRemovalPreparationException">Preparation failed again. Only the new target can be used.</exception>
     public void RetryDeviceRemoval(DeviceRemovalTarget target, bool force = false)
         => new Removal(this).RetryDeviceRemoval(target, force);
+
+    /// <summary>
+    /// Makes one safe rollback attempt for an unpublished attachment after a failed or canceled mount.
+    /// The caller must retain exclusive ownership of the attachment and its backing service.
+    /// </summary>
+    /// <param name="target">The original target saved during <see cref="DeviceAttachment.OnAssigned"/>.</param>
+    /// <param name="discoveryError">The reason to wait when discovery is pending, otherwise null.</param>
+    /// <returns>The outcome for the original assignment. Only <see cref="DeviceRollbackResult.DiscoveryPending"/>
+    /// permits another call with this target. Apply a bounded delay outside the adapter gate before retrying.</returns>
+    /// <remarks>
+    /// Initial discovery does not sleep or prepare volumes while pending. Once discovery succeeds,
+    /// normal synchronous safe removal applies. Do not retry this operation after an exception.
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="target"/> is null.</exception>
+    /// <exception cref="InvalidOperationException">The target belongs to another adapter or is already in use or consumed.</exception>
+    /// <exception cref="IOException">Identity checks, preparation or removal failed.</exception>
+    public DeviceRollbackResult RollbackDevice(DeviceRollbackTarget target, out IOException? discoveryError)
+        => new Removal(this).RollbackDevice(target, out discoveryError);
 
     internal void RemoveAssigned(AdapterAssignments.Assignment assignment, bool safe)
         => new Removal(this).RemoveAssigned(assignment, safe);

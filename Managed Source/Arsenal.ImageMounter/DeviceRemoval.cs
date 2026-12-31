@@ -104,6 +104,54 @@ public sealed class DeviceRemovalTarget
     }
 }
 
+/// <summary>Outcome of a safe rollback attempt for an unpublished disk.</summary>
+public enum DeviceRollbackResult
+{
+    /// <summary>The adapter or Windows disk identity is pending. No removal was attempted.</summary>
+    DiscoveryPending,
+
+    /// <summary>The original assignment is absent or superseded. No removal was attempted.</summary>
+    NoLongerAssigned,
+
+    /// <summary>Safe removal of the original assignment succeeded.</summary>
+    Removed
+}
+
+/// <summary>
+/// Identifies the original create request for <see cref="ScsiAdapter.RollbackDevice"/>.
+/// Generation checks are process-local. The driver cannot atomically compare and remove across processes.
+/// </summary>
+public sealed class DeviceRollbackTarget
+{
+    private readonly AdapterAssignments.Assignment assignment;
+    private int used;
+
+    internal DeviceRollbackTarget(AdapterAssignments.Assignment assignment)
+    {
+        this.assignment = assignment;
+    }
+
+    /// <summary>Gets the adapter device number assigned to the failed mount.</summary>
+    public uint DeviceNumber => assignment.Reply.DeviceNumber;
+
+    internal AdapterAssignments.Assignment BeginAttempt(AdapterAssignments adapter)
+    {
+        if (!assignment.BelongsTo(adapter))
+        {
+            throw new InvalidOperationException("The selected disk belongs to another adapter.");
+        }
+
+        if (Interlocked.Exchange(ref used, 1) != 0)
+        {
+            throw new InvalidOperationException("This rollback target has already been used.");
+        }
+
+        return assignment;
+    }
+
+    internal void AllowDiscoveryRetry() => Volatile.Write(ref used, 0);
+}
+
 internal enum RemovalState
 {
     Writable,
@@ -143,6 +191,11 @@ internal abstract class DeviceRemoval
 
     private sealed class ChildNotPresentException(string message, Win32Exception error) : IOException(message, error);
 
+    // Only the first strict inspection of an unpublished assignment may wait for discovery.
+    internal static bool IsDiscoveryPending(IOException error)
+        => error is MissingDriveNameException or NativeFileIO.RemovalChildOpenException
+            { InnerException: Win32Exception { NativeErrorCode: NativeConstants.ERROR_NO_SUCH_DEVICE } };
+
     internal static RemovalPath ResolveDevicePath(uint number, IEnumerable<uint> children,
                                                   Func<uint, (string Path, SCSI_ADDRESS Address)> identify)
     {
@@ -171,9 +224,10 @@ internal abstract class DeviceRemoval
 
         if (failures is [(var failedChild, var error)])
         {
-            if (error is NativeFileIO.RemovalChildException failure && failure.Child == failedChild)
+            if ((error is NativeFileIO.RemovalChildException failure && failure.Child == failedChild)
+                || (error is NativeFileIO.RemovalChildOpenException open && open.Child == failedChild))
             {
-                ExceptionDispatchInfo.Capture(failure).Throw();
+                ExceptionDispatchInfo.Capture(error).Throw();
             }
 
             var message = $"Cannot identify child {failedChild} during lookup of device {number:X6}.";
@@ -509,6 +563,45 @@ internal abstract class DeviceRemoval
         {
             throw new AggregateException(failures);
         }
+    }
+
+    internal DeviceRollbackResult RollbackDevice(DeviceRollbackTarget target, out IOException? discoveryError)
+    {
+        if (target is null)
+        {
+            throw new ArgumentNullException(nameof(target));
+        }
+
+        discoveryError = null;
+        var assignment = target.BeginAttempt(Assignments);
+        var current = assignment.CheckCurrentOnce(Query);
+        if (current is false)
+        {
+            return DeviceRollbackResult.NoLongerAssigned;
+        }
+
+        if (current is null)
+        {
+            discoveryError = new IOException($"Incomplete adapter response for device {target.DeviceNumber:X6}.");
+            target.AllowDiscoveryRetry();
+            return DeviceRollbackResult.DiscoveryPending;
+        }
+
+        RemovalDisk disk;
+        try
+        {
+            disk = Inspect(target.DeviceNumber, out _);
+        }
+        catch (IOException error) when (IsDiscoveryPending(error))
+        {
+            discoveryError = error;
+            target.AllowDiscoveryRetry();
+            return DeviceRollbackResult.DiscoveryPending;
+        }
+
+        // No later discovery failure can authorize repeating preparation or the remove request.
+        RemoveSafely(assignment, disk);
+        return DeviceRollbackResult.Removed;
     }
 
     internal void RemoveAssigned(AdapterAssignments.Assignment assignment, bool safe)

@@ -15,6 +15,8 @@ using System.ComponentModel;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using Xunit;
 
 namespace Arsenal.ImageMounter.Tests;
@@ -437,17 +439,24 @@ public sealed class RemovalTests
         devices.AssertClosed();
     }
 
-    private static (string Path, SCSI_ADDRESS Address) QueryChild(uint child, uint status, int addressError)
+    private static (string Path, SCSI_ADDRESS Address) QueryChild(uint child, uint status, int addressError,
+                                                                 Win32Exception? openError = null)
     {
-        SCSI_ADDRESS? ReadAddress(string path, out int error)
+        SafeFileHandle Open(string path)
         {
             Assert.Equal(0u, status);
             Assert.Equal("pdo", path);
+            return openError is null ? new(new IntPtr(1), ownsHandle: false) : throw openError;
+        }
+
+        SCSI_ADDRESS? ReadAddress(SafeFileHandle device, out int error)
+        {
+            Assert.False(device.IsClosed);
             error = addressError;
             return error == 0 ? new SCSI_ADDRESS(1, 7) : null;
         }
 
-        return NativeFileIO.QueryRemovalDevice(child, status == 0 ? "pdo" : null, status, ReadAddress);
+        return NativeFileIO.QueryRemovalDevice(child, status == 0 ? "pdo" : null, status, Open, ReadAddress);
     }
 
     [Theory]
@@ -503,9 +512,59 @@ public sealed class RemovalTests
     {
         var openError = new Win32Exception(55);
         var failure = Assert.ThrowsAny<IOException>(() => DeviceRemoval.ResolveDevicePath(7, [12u], child =>
-            NativeFileIO.QueryRemovalDevice(child, "pdo", 0, (string _, out int _) => throw openError)));
+            QueryChild(child, 0, 0, openError)));
         Assert.IsNotType<NativeFileIO.RemovalChildException>(failure);
         Assert.Same(openError, failure.InnerException);
+    }
+
+    [Fact]
+    public void CompletedChildSearchCanWaitForDiscoveryButStillAcceptsALaterMatch()
+    {
+        var openError = new Win32Exception(NativeConstants.ERROR_NO_SUCH_DEVICE);
+        (string, SCSI_ADDRESS) Identify(uint child)
+            => child switch
+            {
+                11 => ("other", new SCSI_ADDRESS(1, 8)),
+                12 => QueryChild(child, 0, 0, openError),
+                _ => QueryChild(child, 0, 0)
+            };
+
+        foreach (var children in new uint[][] { [], [11] })
+        {
+            var missing = Assert.ThrowsAny<DriveNotFoundException>(() => DeviceRemoval.ResolveDevicePath(7, children, Identify));
+            Assert.True(DeviceRemoval.IsDiscoveryPending(missing));
+        }
+
+        var failure = Assert.Throws<NativeFileIO.RemovalChildOpenException>(() =>
+            DeviceRemoval.ResolveDevicePath(7, [11u, 12u], Identify));
+        Assert.Equal(12u, failure.Child);
+        Assert.Same(openError, failure.InnerException);
+        Assert.True(DeviceRemoval.IsDiscoveryPending(failure));
+        Assert.Equal(new RemovalPath(13, "pdo"), DeviceRemoval.ResolveDevicePath(7, [11u, 12u, 13u], Identify));
+    }
+
+    [Fact]
+    public void IncompleteOrAmbiguousLookupCannotRequestDiscoveryWait()
+    {
+        var missing = new Win32Exception(NativeConstants.ERROR_NO_SUCH_DEVICE);
+        static IEnumerable<uint> Interrupted()
+        {
+            yield return 12;
+            throw new IOException("Child enumeration failed.");
+        }
+
+        static void Reject(IEnumerable<uint> children, Func<uint, (string, SCSI_ADDRESS)> identify)
+            => Assert.False(DeviceRemoval.IsDiscoveryPending(Assert.ThrowsAny<IOException>(() =>
+                DeviceRemoval.ResolveDevicePath(7, children, identify))));
+
+        Reject(Interrupted(), child => QueryChild(child, 0, 0, missing));
+        Reject([12u, 13u], child => QueryChild(child, 0, 0, missing));
+        Reject([12u, 13u], child => QueryChild(child, 0, 0, child == 12 ? missing : new Win32Exception(5)));
+        Reject([12u], child => QueryChild(child, 0, 0, new Win32Exception(NativeConstants.ERROR_ACCESS_DENIED)));
+        Reject([12u], child => QueryChild(child, 0, NativeConstants.ERROR_NO_SUCH_DEVICE));
+        Reject([12u], child => QueryChild(child, NativeConstants.ERROR_NO_SUCH_DEVICE, 0));
+        Reject([12u], _ => throw missing);
+        Assert.False(DeviceRemoval.IsDiscoveryPending(new DriveNotFoundException()));
     }
 
     [Theory]
@@ -1233,6 +1292,169 @@ public sealed class RemovalTests
         Assert.NotNull(failure);
         Assert.IsNotType<DeviceRemovalPreparationException>(failure);
         Assert.Same(denied, failure.GetBaseException());
+        devices.AssertClosed();
+    }
+
+    [Fact]
+    public void RollbackWaitsOnlyForTheOriginalAssignmentAndFirstDiskInspection()
+    {
+        var devices = new Devices { OnInspect = MissingName };
+        var target = new DeviceRollbackTarget(devices.Table.Submit(() => devices.Disk, default));
+        Assert.Equal(DeviceRollbackResult.DiscoveryPending, devices.RollbackDevice(target, out var missing));
+        _ = Assert.IsAssignableFrom<DriveNotFoundException>(missing);
+        Assert.Equal(1, devices.Queries);
+        Assert.Equal(1, devices.Inspections);
+
+        // A listed zero-size response can follow a complete one between attempts.
+        devices.Reply = number => new(number, 0, 0, 0, devices.Disk.Flags, null, null);
+        Assert.Equal(DeviceRollbackResult.DiscoveryPending, devices.RollbackDevice(target, out var incomplete));
+        _ = Assert.IsType<IOException>(incomplete);
+        Assert.Equal(2, devices.Queries);
+        Assert.Equal(1, devices.Inspections);
+
+        devices.Reply = null;
+        var openError = new Win32Exception(NativeConstants.ERROR_NO_SUCH_DEVICE);
+        devices.OnInspect = () => _ = DeviceRemoval.ResolveDevicePath(7, [12u], child => QueryChild(child, 0, 0, openError));
+        Assert.Equal(DeviceRollbackResult.DiscoveryPending, devices.RollbackDevice(target, out var opening));
+        Assert.Same(openError, Assert.IsType<NativeFileIO.RemovalChildOpenException>(opening).InnerException);
+        Assert.Equal(3, devices.Queries);
+        Assert.Empty(devices.Calls);
+
+        devices.OnInspect = null;
+        Assert.Equal(DeviceRollbackResult.Removed, devices.RollbackDevice(target, out var ready));
+        Assert.Null(ready);
+        Assert.Throws<InvalidOperationException>(() => devices.RollbackDevice(target, out _));
+        Assert.Equal(["lock A", "dismount A", "offline A", "remove 7"],
+                     devices.Calls.Where(action => action is "lock A" or "dismount A" or "offline A" or "remove 7"));
+        devices.AssertClosed();
+    }
+
+    [Theory]
+    [InlineData("absent")]
+    [InlineData("new generation")]
+    [InlineData("different backing")]
+    public void RollbackDoesNotFollowAReassignedNumber(string change)
+    {
+        var devices = new Devices { OnInspect = MissingName };
+        var target = new DeviceRollbackTarget(devices.Table.Submit(() => devices.Disk, default));
+        Assert.Equal(DeviceRollbackResult.DiscoveryPending, devices.RollbackDevice(target, out _));
+        if (change == "new generation")
+        {
+            _ = devices.Table.Submit(() => devices.Disk, default);
+            devices.Reply = _ => throw new InvalidOperationException("Superseded generation queried.");
+        }
+        else
+        {
+            devices.Reply = number => change == "absent" ? null
+                : new(number, devices.Disk.DiskSize, 4096, 0, devices.Disk.Flags, "replacement", null);
+        }
+
+        Assert.Equal(DeviceRollbackResult.NoLongerAssigned, devices.RollbackDevice(target, out var error));
+        Assert.Null(error);
+        Assert.Equal(1, devices.Inspections);
+        Assert.Empty(devices.Calls);
+        Assert.Throws<InvalidOperationException>(() => devices.RollbackDevice(target, out _));
+    }
+
+    [Fact]
+    public async Task DiscoveryReleasesTheGenerationLockAndRechecksBeforePreparation()
+    {
+        var devices = new Devices();
+        var target = new DeviceRollbackTarget(devices.Table.Submit(() => devices.Disk, default));
+        using var inspecting = new ManualResetEventSlim();
+        using var replaced = new ManualResetEventSlim();
+        devices.OnInspect = () =>
+        {
+            inspecting.Set();
+            Assert.True(replaced.Wait(TimeSpan.FromSeconds(5)));
+        };
+
+        var rollback = Task.Run(() => Assert.Throws<IOException>(() => devices.RollbackDevice(target, out _)));
+        try
+        {
+            Assert.True(inspecting.Wait(TimeSpan.FromSeconds(5)));
+            _ = devices.Table.Submit(() => devices.Disk, default);
+        }
+        finally
+        {
+            replaced.Set();
+            _ = await rollback;
+        }
+
+        Assert.Empty(devices.Calls);
+        Assert.Throws<InvalidOperationException>(() => devices.RollbackDevice(target, out _));
+    }
+
+    [Fact]
+    public void RollbackRejectsWrongAdapterAndConcurrentUse()
+    {
+        var devices = new Devices();
+        var target = new DeviceRollbackTarget(devices.Table.Submit(() => devices.Disk, default));
+        var other = new Devices();
+        Assert.Throws<ArgumentNullException>(() => devices.RollbackDevice(null!, out _));
+        Assert.Throws<InvalidOperationException>(() => other.RollbackDevice(target, out _));
+        Assert.Equal(0, other.Queries);
+        devices.OnInspect = () =>
+        {
+            Assert.Throws<InvalidOperationException>(() => devices.RollbackDevice(target, out _));
+            throw new DriveNotFoundException();
+        };
+        Assert.Throws<DriveNotFoundException>(() => devices.RollbackDevice(target, out _));
+        Assert.Throws<InvalidOperationException>(() => devices.RollbackDevice(target, out _));
+        Assert.Empty(devices.Calls);
+    }
+
+    [Theory]
+    [InlineData("second inspection")]
+    [InlineData("lock A")]
+    [InlineData("remount")]
+    [InlineData("remove 7")]
+    public void RollbackNeverRestartsSafeRemovalAfterInitialDiscovery(string failure)
+    {
+        var devices = new Devices();
+        var target = new DeviceRollbackTarget(devices.Table.Submit(() => devices.Disk, default));
+        if (failure == "remount")
+        {
+            devices.States["state A"] = RemovalState.Unmounted;
+        }
+
+        devices.OnInspect = () =>
+        {
+            if (failure == "second inspection" && devices.Inspections == 2)
+            {
+                MissingName();
+            }
+        };
+        devices.OnOperation = action =>
+        {
+            if (failure == "remount" && action == "state A" && devices.Calls.Count(call => call == action) == 3)
+            {
+                devices.States.Clear();
+            }
+            else if (action == failure)
+            {
+                if (action == "lock A")
+                {
+                    throw new Win32Exception(NativeConstants.ERROR_ACCESS_DENIED);
+                }
+
+                MissingName();
+            }
+        };
+
+        var error = Assert.ThrowsAny<IOException>(() => devices.RollbackDevice(target, out _));
+        if (failure == "lock A")
+        {
+            Assert.Equal(DeviceRemovalRetryReason.VolumeLockDenied, Assert.IsType<DeviceRemovalPreparationException>(error).Reason);
+        }
+        else if (failure == "remount")
+        {
+            Assert.Equal(3, devices.Calls.Count(action => action == "state A"));
+        }
+
+        Assert.Throws<InvalidOperationException>(() => devices.RollbackDevice(target, out _));
+        Assert.Equal(failure == "remove 7" ? 1 : 0, devices.Calls.Count(action => action == "remove 7"));
+        Assert.Equal(failure == "second inspection" ? 0 : 1, devices.Calls.Count(action => action == "snapshot"));
         devices.AssertClosed();
     }
 

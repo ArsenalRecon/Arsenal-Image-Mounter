@@ -227,6 +227,13 @@ public sealed class AttachmentTests
         public bool Held { get; private set; }
         public bool Submitted { get; private set; }
         public DeviceProperties? Reply { get; private set; }
+        public DeviceRollbackTarget? Target { get; private set; }
+
+        protected override void OnAssigned(DeviceProperties device, DeviceRollbackTarget target)
+        {
+            Target = target;
+            base.OnAssigned(device, target);
+        }
 
         public override IDisposable Enter(bool assigned, CancellationToken cancellationToken)
         {
@@ -246,6 +253,7 @@ public sealed class AttachmentTests
             Assert.True(Held);
             Assert.True(Submitted);
             Assert.Null(Reply);
+            Assert.Equal(device.DeviceNumber, Assert.IsType<DeviceRollbackTarget>(Target).DeviceNumber);
             Reply = device;
         }
 
@@ -258,7 +266,8 @@ public sealed class AttachmentTests
         using var owner = new Owner();
         var number = uint.MaxValue;
         Assert.Throws<OperationCanceledException>(() =>
-            owner.Submit(() => throw new IOException(), ref number, new CancellationToken(true)));
+            owner.Submit(new(), () => throw new IOException(), ref number, new CancellationToken(true)));
+        Assert.Null(owner.Target);
         Assert.False(owner.Submitted);
         Assert.False(owner.Held);
         Assert.Null(owner.Reply);
@@ -284,7 +293,8 @@ public sealed class AttachmentTests
             return reply;
         }
 
-        var error = Record.Exception(() => owner.Submit(Create, ref number, source.Token));
+        var table = new AdapterAssignments();
+        var error = Record.Exception(() => owner.Submit(table, Create, ref number, source.Token));
         if (cancel)
         {
             Assert.IsType<OperationCanceledException>(error);
@@ -296,6 +306,11 @@ public sealed class AttachmentTests
 
         Assert.False(owner.Held);
         Assert.Same(reply, owner.Reply);
+        var original = Assert.IsType<DeviceRollbackTarget>(owner.Target).BeginAttempt(table);
+        reply.Filename = "edited by caller";
+        Assert.True(original.IsCurrentOnce(_ => new(7, 8192, 512, 0, DeviceFlags.TypeVM, null, null)));
+        _ = table.Submit(() => new(7, 8192, 512, 0, DeviceFlags.TypeVM, null, null), default);
+        Assert.False(original.IsCurrentOnce(_ => throw new InvalidOperationException()));
         Assert.Equal(7U, number);
     }
 
@@ -304,7 +319,8 @@ public sealed class AttachmentTests
     {
         using var owner = new Owner();
         var number = uint.MaxValue;
-        Assert.Throws<IOException>(() => owner.Submit(() => throw new IOException(), ref number, default));
+        Assert.Throws<IOException>(() => owner.Submit(new(), () => throw new IOException(), ref number, default));
+        Assert.Null(owner.Target);
         Assert.False(owner.Held);
         Assert.True(owner.Submitted);
         Assert.Null(owner.Reply);

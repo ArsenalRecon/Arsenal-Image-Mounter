@@ -3409,7 +3409,8 @@ Currently, the following application has files open on this volume:
     {
         try
         {
-            return QueryScsiAddress(NtDevicePath, out _);
+            using var device = OpenScsiDevice(NtDevicePath);
+            return QueryScsiAddress(device, out _);
         }
         catch (Exception ex)
         {
@@ -3419,10 +3420,13 @@ Currently, the following application has files open on this volume:
     }
 
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
-    private static SCSI_ADDRESS? QueryScsiAddress(string path, out int error)
+    private static SafeFileHandle OpenScsiDevice(string path)
+        => NtCreateFile(path, 0, 0, FileShare.ReadWrite, NtCreateDisposition.Open,
+                        NtCreateOptions.NonDirectoryFile, 0, null, out _);
+
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    private static SCSI_ADDRESS? QueryScsiAddress(SafeFileHandle device, out int error)
     {
-        using var device = NtCreateFile(path, 0, 0, FileShare.ReadWrite, NtCreateDisposition.Open,
-                                        NtCreateOptions.NonDirectoryFile, 0, null, out _);
         var address = GetScsiAddress(device);
         error = address.HasValue ? 0 : Marshal.GetLastWin32Error();
         return address;
@@ -5319,16 +5323,23 @@ Currently, the following application has files open on this volume:
         }
     }
 
-    internal delegate SCSI_ADDRESS? ReadScsiAddress(string path, out int error);
+    internal sealed class RemovalChildOpenException(uint child, Win32Exception error)
+        : IOException($"Cannot open child {child} to query its SCSI address.", error)
+    {
+        internal uint Child => child;
+    }
+
+    internal delegate SCSI_ADDRESS? ReadScsiAddress(SafeFileHandle device, out int error);
 
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     internal static (string Path, SCSI_ADDRESS Address) QueryRemovalDevice(uint devInst)
     {
         var path = GetPhysicalDeviceObjectNtPath(devInst, out var status);
-        return QueryRemovalDevice(devInst, path, status, QueryScsiAddress);
+        return QueryRemovalDevice(devInst, path, status, OpenScsiDevice, QueryScsiAddress);
     }
 
     internal static (string Path, SCSI_ADDRESS Address) QueryRemovalDevice(uint devInst, string? path, uint status,
+                                                                         Func<string, SafeFileHandle> open,
                                                                          ReadScsiAddress readAddress)
     {
         if (status != 0 || path is null || string.IsNullOrWhiteSpace(path))
@@ -5336,8 +5347,21 @@ Currently, the following application has files open on this volume:
             throw new RemovalChildException(devInst, status);
         }
 
-        var address = readAddress(path, out var error) ?? throw new RemovalChildException(devInst, new Win32Exception(error));
-        return (path, address);
+        SafeFileHandle device;
+        try
+        {
+            device = open(path);
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == NativeConstants.ERROR_NO_SUCH_DEVICE)
+        {
+            throw new RemovalChildOpenException(devInst, ex);
+        }
+
+        using (device)
+        {
+            var address = readAddress(device, out var error) ?? throw new RemovalChildException(devInst, new Win32Exception(error));
+            return (path, address);
+        }
     }
 
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]

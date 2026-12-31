@@ -36,26 +36,30 @@ public abstract class DeviceAttachment
     /// </summary>
     public abstract void Assigned(DeviceProperties device);
 
-    internal DeviceFlags Submit(Func<DeviceProperties> create, ref uint number, CancellationToken token)
-        => Submit(before =>
-        {
-            before();
-            return create();
-        }, ref number, token);
+    /// <summary>
+    /// Called in the submission scope before cancellation is observed. The default
+    /// implementation calls <see cref="Assigned"/>. Override to save the rollback
+    /// target alongside the ownership record for an unpublished attachment.
+    /// </summary>
+    /// <param name="device">The successful create reply.</param>
+    /// <param name="target">The original assignment for <see cref="ScsiAdapter.RollbackDevice"/>.</param>
+    protected virtual void OnAssigned(DeviceProperties device, DeviceRollbackTarget target)
+        => Assigned(device);
 
-    internal DeviceFlags Submit(Func<Action, DeviceProperties> create, ref uint number, CancellationToken token)
+    internal AdapterAssignments.Assignment Submit(AdapterAssignments table, Func<DeviceProperties> create,
+                                                  ref uint number, CancellationToken token)
     {
-        DeviceProperties device;
+        AdapterAssignments.Assignment assignment;
         using (Enter(false, token))
         {
             token.ThrowIfCancellationRequested();
-            device = create(BeforeSubmit);
-            number = device.DeviceNumber;
-            Assigned(device);
+            assignment = table.Submit(create, token, BeforeSubmit);
+            number = assignment.Reply.DeviceNumber;
+            OnAssigned(assignment.Reply, new(assignment));
         }
 
         token.ThrowIfCancellationRequested();
-        return device.Flags;
+        return assignment;
     }
 
     internal static void Pause(TimeSpan delay, CancellationToken token)
@@ -115,6 +119,8 @@ internal sealed class AdapterAssignments
 
         internal bool BelongsTo(AdapterAssignments adapter) => ReferenceEquals(owner, adapter);
 
+        // The attachment callback can edit DeviceProperties.Filename before the first identity check.
+        private readonly DeviceProperties initial = existing ? reply : reply.Snapshot();
         private DeviceProperties? verified = existing ? reply : null;
 
         private bool? Matches(Func<uint, DeviceProperties?> query)
@@ -140,7 +146,7 @@ internal sealed class AdapterAssignments
                 throw new System.IO.IOException($"Incomplete identity for device {reply.DeviceNumber:X6}.");
             }
 
-            if (!SameDevice(verified ?? reply, actual, verified is null))
+            if (!SameDevice(verified ?? initial, actual, verified is null))
             {
                 owner.current.Remove(reply.DeviceNumber);
                 return false;
@@ -250,15 +256,19 @@ internal sealed class AdapterAssignments
 
         internal bool IsCurrent(Func<uint, DeviceProperties?> query) => Decide(query, null);
 
-        // A post-flush recheck may only use a complete, immediate reply.
         // Never hold the generation lock while walking the device tree.
-        internal bool IsCurrentOnce(Func<uint, DeviceProperties?> query)
+        // Null means the device is still listed but its identity is pending.
+        internal bool? CheckCurrentOnce(Func<uint, DeviceProperties?> query)
         {
             lock (owner.current)
             {
-                return Matches(query) ?? throw IncompleteResponse(1);
+                return Matches(query);
             }
         }
+
+        // A post-flush recheck may only use a complete, immediate reply.
+        internal bool IsCurrentOnce(Func<uint, DeviceProperties?> query)
+            => CheckCurrentOnce(query) ?? throw IncompleteResponse(1);
 
         // A null match means listed but not ready. Release both scopes before a new decision.
         private bool Decide(Func<uint, DeviceProperties?> query, Action? change, CancellationToken token = default,
