@@ -24,14 +24,7 @@ AIMWrFltrDeviceWorkerThread(PVOID Context)
         KeGetCurrentThread(),
         device_extension->DeviceObject));
 
-    PUCHAR block_buffer = new UCHAR[DIFF_BLOCK_SIZE];
-
-    if (block_buffer == NULL)
-    {
-        PsTerminateSystemThread(STATUS_INSUFFICIENT_RESOURCES);
-        return;
-    }
-
+    PUCHAR block_buffer = device_extension->WorkerBuffer;
     PLIST_ENTRY request = &device_extension->ListHead;
 
     KLOCK_QUEUE_HANDLE lock_handle = { 0 };
@@ -56,8 +49,11 @@ AIMWrFltrDeviceWorkerThread(PVOID Context)
 
         AIMWrFltrReleaseLock(&lock_handle, &lowest_assumed_irql);
 
+        // ShutdownThread stops admission. A producer may still hold a
+        // remove lock and be about to enqueue its request. Only cleanup
+        // signals StopWorker after the last such lock has drained.
         if (request == &device_extension->ListHead &&
-            device_extension->ShutdownThread)
+            device_extension->StopWorker)
         {
             KdPrint((__FUNCTION__ ": Device %p queue empty, worker thread shutting down\n",
                 device_extension->DeviceObject));
@@ -133,7 +129,11 @@ AIMWrFltrDeviceWorkerThread(PVOID Context)
                         DbgBreakPoint();
 #endif
 
-                    device_extension->Statistics.DelayWriteFailed = TRUE;
+                    if (!device_extension->Statistics.DelayWriteFailed)
+                    {
+                        device_extension->Statistics.LastErrorCode = status;
+                        device_extension->Statistics.DelayWriteFailed = TRUE;
+                    }
 
                     DbgPrint(__FUNCTION__ ": Delayed write failed: 0x%X\n",
                         status);
@@ -201,7 +201,10 @@ AIMWrFltrDeviceWorkerThread(PVOID Context)
                     (int)io_stack->MajorFunction,
                     status);
 
-                device_extension->Statistics.LastErrorCode = status;
+                if (!device_extension->Statistics.DelayWriteFailed)
+                {
+                    device_extension->Statistics.LastErrorCode = status;
+                }
             }
         }
 
@@ -210,8 +213,6 @@ AIMWrFltrDeviceWorkerThread(PVOID Context)
 
     KdPrint((__FUNCTION__ ": Terminating worker thread for device %p\n",
         device_extension->DeviceObject));
-
-    delete[] block_buffer;
 
     PsTerminateSystemThread(STATUS_SUCCESS);
 }

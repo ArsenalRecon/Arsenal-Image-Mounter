@@ -373,6 +373,8 @@ typedef struct _DEVICE_EXTENSION
     // Sector size of diff device
     //
     ULONG DiffDeviceSectorSize;
+    PUCHAR DiffHeaderBuffer;
+    NTSTATUS DiffInitializationError;
 
     //
     // RemoveLock prevents removal of a device while it is busy.
@@ -418,6 +420,8 @@ typedef struct _DEVICE_EXTENSION
     // Handle to running worker thread
     //
     HANDLE WorkerThread;
+    PUCHAR WorkerBuffer;
+    volatile bool StopWorker;
 
     //
     // must synchronize paging path notifications
@@ -862,7 +866,7 @@ extern "C"
         AIMWrFltrSyncFilterWithTarget(IN PDEVICE_OBJECT FilterDevice,
             IN PDEVICE_OBJECT TargetDevice);
 
-    VOID
+    NTSTATUS
         AIMWrFltrCleanupDevice(IN PDEVICE_EXTENSION DeviceExtension);
 
     NTSTATUS

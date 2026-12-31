@@ -467,6 +467,14 @@ AIMWrFltrDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
     case IOCTL_AIMWRFLTR_DELETE_ON_CLOSE:
     {
+        if (!NT_SUCCESS(device_extension->DiffInitializationError))
+        {
+            status = device_extension->DiffInitializationError;
+            Irp->IoStatus.Status = status;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return status;
+        }
+
         FILE_DISPOSITION_INFORMATION file_dispose = { TRUE };
 
         status = ZwSetInformationFile(device_extension->DiffDeviceHandle,

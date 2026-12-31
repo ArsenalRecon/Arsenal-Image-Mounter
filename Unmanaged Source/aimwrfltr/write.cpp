@@ -40,7 +40,10 @@ AIMWrFltrWrite(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
 
         if (!NT_SUCCESS(status))
         {
-            status = STATUS_MEDIA_WRITE_PROTECTED;
+            if (NT_SUCCESS(device_extension->DiffInitializationError))
+            {
+                status = STATUS_MEDIA_WRITE_PROTECTED;
+            }
 
             Irp->IoStatus.Status = status;
             IoCompleteRequest(Irp, IO_NO_INCREMENT);
@@ -598,6 +601,15 @@ AIMWrFltrFlushBuffers(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
     if (device_extension->ShutdownThread)
     {
         return AIMWrFltrHandleRemovedDevice(Irp);
+    }
+
+    if (!NT_SUCCESS(device_extension->DiffInitializationError))
+    {
+        NTSTATUS failure = device_extension->DiffInitializationError;
+        Irp->IoStatus.Information = 0;
+        Irp->IoStatus.Status = failure;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return failure;
     }
 
     if (!device_extension->Statistics.IsProtected ||
