@@ -175,7 +175,8 @@ internal abstract class DeviceRemoval
     protected abstract AdapterAssignments Assignments { get; }
     protected virtual IOverlayRemovalTransport? OverlayTransport => null;
     protected abstract DeviceProperties? Query(uint number);
-    protected abstract RemovalDisk Inspect(uint number, out RemovalPath path);
+    protected abstract RemovalDisk Inspect(uint number, out RemovalPath path, out RemovalState writeState);
+    private RemovalDisk Inspect(uint number, out RemovalPath path) => Inspect(number, out path, out _);
     protected abstract IReadOnlyDictionary<string, DiskExtent[]> Snapshot(RemovalDisk disk);
     protected abstract SafeFileHandle OpenVolume(string name, FileAccess access);
     protected abstract DiskExtent[] Extents(SafeFileHandle volume);
@@ -659,15 +660,20 @@ internal abstract class DeviceRemoval
         }
     }
 
-    private RemovalPath VerifyDisk(AdapterAssignments.Assignment assignment, RemovalDisk disk)
+    private (RemovalPath Path, RemovalState WriteState) VerifyDisk(AdapterAssignments.Assignment assignment,
+                                                                 RemovalDisk disk, bool prepared = false)
     {
         var number = assignment.Reply.DeviceNumber;
-        if (!assignment.IsCurrent(Query) || Inspect(number, out var path) != disk)
+        // A prepared filter rejects writes on the same disk. Require actual write
+        // protection on this open. A locked disk also reports Writable == false.
+        var expected = prepared ? disk with { Writable = false } : disk;
+        if (!assignment.IsCurrent(Query) || Inspect(number, out var path, out var writeState) != expected
+            || (prepared && writeState != RemovalState.ReadOnly))
         {
             throw new IOException($"Device {number:X6} disappeared or changed during removal.");
         }
 
-        return path;
+        return (path, writeState);
     }
 
     internal void RetryDeviceRemoval(DeviceRemovalTarget target, bool force)
@@ -701,24 +707,25 @@ internal abstract class DeviceRemoval
                               CancellationToken token = default)
     {
         token.ThrowIfCancellationRequested();
-        RemovalPath path = default;
-        RemovalPath? boundPath = null;
+        (RemovalPath Path, RemovalState WriteState) inspection = default;
+        (RemovalPath Path, RemovalState WriteState)? beforeSave = null;
         var number = assignment.Reply.DeviceNumber;
         var ownershipConfirmed = false;
-        RemovalPath Verify()
+        RemovalPath Verify(bool requireProtection = false)
         {
             ownershipConfirmed = false;
-            path = VerifyDisk(assignment, disk);
-            if (boundPath is { } original && path != original)
+            inspection = VerifyDisk(assignment, disk, requireProtection);
+            if (beforeSave is { } original && (inspection.Path != original.Path
+                || (!requireProtection && inspection.WriteState != original.WriteState)))
             {
-                throw new IOException($"Device path changed after overlay preparation for device {number:X6}.");
+                throw new IOException($"Device path or write state changed after overlay preparation for device {number:X6}.");
             }
 
             ownershipConfirmed = true;
-            return path;
+            return inspection.Path;
         }
 
-        var prepared = AcquireVolumes(assignment, disk, Verify, retry);
+        var prepared = AcquireVolumes(assignment, disk, () => Verify(), retry);
         var offlineCount = 0;
         OverlayRemovalOperation? overlay = null;
         try
@@ -761,10 +768,10 @@ internal abstract class DeviceRemoval
             token.ThrowIfCancellationRequested();
             if (OverlayTransport is { } transport)
             {
-                overlay = OverlayRemovalOperation.Prepare(transport, assignment, (disk, path));
+                overlay = OverlayRemovalOperation.Prepare(transport, assignment, (disk, inspection.Path));
                 if (overlay.SaveResult == OverlaySaveResult.Prepared)
                 {
-                    boundPath = path;
+                    beforeSave = inspection;
                 }
                 else if (overlay.SaveResult != OverlaySaveResult.NotRequired)
                 {
@@ -776,9 +783,10 @@ internal abstract class DeviceRemoval
 
             // A skipped volume remains online and may have mounted during
             // dismount or offline. It is too late to acquire more locks.
+            var requireProtection = overlay?.SaveResult == OverlaySaveResult.Prepared;
             foreach (var (name, extents) in prepared.Unmounted)
             {
-                _ = Verify();
+                _ = Verify(requireProtection);
                 RemovalState state;
                 try
                 {
@@ -798,7 +806,7 @@ internal abstract class DeviceRemoval
             }
 
             // Serialize the final generation check and the one remove request.
-            _ = Verify();
+            _ = Verify(requireProtection);
             ownershipConfirmed = false;
             assignment.RemoveVerified(Query, target =>
             {
@@ -836,9 +844,10 @@ internal abstract class DeviceRemoval
                 errors.Add(overlay.AbortError ?? new OverlayPersistenceException("Overlay withdrawal was not confirmed."));
                 ownershipConfirmed = false;
             }
-            else if (overlay?.RemovalResult == OverlayRemovalResult.Indeterminate)
+            else if (overlay?.AbortConfirmed == true && ownershipConfirmed)
             {
-                // Even with no volumes, a lost decision needs fresh evidence of the original disk.
+                // Withdrawal ends write protection. Verify the original disk even without
+                // volumes to restore. Never use an abort to regain lost ownership.
                 try
                 {
                     _ = Verify();

@@ -78,6 +78,12 @@ public sealed class OverlayRemovalTests
         internal SafeFileHandle? Owner;
         private SafeFileHandle? disk;
         private uint deviceNumber;
+        private ulong nextAttempt = Attempt;
+        private (uint Number, ulong Attachment, ulong Attempt)? reservation;
+
+        internal RemovalState WriteState(uint number, RemovalState original)
+            => reservation?.Number == number ? RemovalState.ReadOnly : original;
+
         internal Action<string>? OnControl;
         internal readonly List<uint> Prepared = [];
         internal readonly List<uint> Committed = [];
@@ -170,7 +176,13 @@ public sealed class OverlayRemovalTests
                         {
                             Assert.Equal(0UL, ids[3]);
                             words[3] = (uint)Persistence;
-                            ids[3] = Persistence == Result.Prepared && !ZeroAttempt ? Attempt : 0;
+                            if (Persistence == Result.Prepared && !ZeroAttempt)
+                            {
+                                Assert.Null(reservation);
+                                ids[3] = nextAttempt++;
+                                reservation = (deviceNumber, ids[2], ids[3]);
+                            }
+
                             if (Persistence == Result.Failed)
                             {
                                 words[8] = 6;
@@ -183,8 +195,13 @@ public sealed class OverlayRemovalTests
                         else
                         {
                             Assert.Equal(3U, words[2]);
-                            Assert.Equal(Attempt, ids[3]);
-                            words[3] = 6;
+                            Assert.Equal((deviceNumber, ids[2], ids[3]), reservation);
+                            words[3] = (uint)Result.Aborted;
+                            if (Fault != "abort")
+                            {
+                                reservation = null;
+                            }
+
                             call = "abort";
                         }
                     }
@@ -201,7 +218,19 @@ public sealed class OverlayRemovalTests
                     ids[4] = 0;
                     var probe = words[2] == 1;
                     Assert.Equal(probe ? 1U : 2U, words[2]);
-                    Assert.Equal(probe ? 0UL : Attempt, ids[3]);
+                    if (probe)
+                    {
+                        Assert.Equal(0UL, ids[3]);
+                    }
+                    else
+                    {
+                        Assert.Equal((deviceNumber, ids[2], ids[3]), reservation);
+                        if (Removal == Response.Accepted && Fault != "commit")
+                        {
+                            reservation = null;
+                        }
+                    }
+
                     var result = probe ? Capability : Removal;
                     words[10] = (uint)result;
                     words[11] = result == Response.Refused ? 0xC0000034 : 0;
@@ -250,7 +279,8 @@ public sealed class OverlayRemovalTests
         {
             Disk = driver.Query(7)!,
             Transport = driver,
-            Reply = driver.Query
+            Reply = driver.Query,
+            WriteState = driver.WriteState
         };
         driver.OnControl = call =>
         {
@@ -258,6 +288,158 @@ public sealed class OverlayRemovalTests
             devices.Calls.Add(call);
         };
         return devices;
+    }
+
+    [Fact]
+    public void PreparationProtectsOnlyTheReservedDiskUntilWithdrawal()
+    {
+        using var driver = new Driver();
+        var devices = SafeDisk(driver);
+        var original = devices.InspectDisk(7);
+        Assert.True(original.Writable);
+
+        using (var sibling = OverlayRemovalOperation.Prepare(driver, driver.Assignments, 8))
+        {
+            Assert.Equal(original, devices.InspectDisk(7));
+            sibling.Abort();
+            Assert.True(sibling.AbortConfirmed);
+        }
+
+        using var attempt = driver.Start();
+        Assert.Equal(original with { Writable = false }, devices.InspectDisk(7));
+        Assert.Equal(original, devices.Identity);
+        attempt.Abort();
+        Assert.True(attempt.AbortConfirmed);
+        Assert.Equal(original, devices.InspectDisk(7));
+
+        driver.Persistence = Result.Failed;
+        Assert.Throws<OverlayPersistenceException>(driver.Start);
+        Assert.Equal(original, devices.InspectDisk(7));
+    }
+
+    [Theory]
+    [InlineData("raw")]
+    [InlineData("mounted")]
+    [InlineData("unmounted")]
+    public void ConfirmedRemovalAllowsOnlyThePreparedWriteTransition(string layout)
+    {
+        using var driver = new Driver();
+        var devices = SafeDisk(driver);
+        if (layout == "raw")
+        {
+            devices.Volumes.Clear();
+        }
+        else if (layout == "unmounted")
+        {
+            devices.States["state A"] = RemovalState.Unmounted;
+        }
+
+        devices.RemoveDeviceSafe(7);
+        if (layout == "unmounted")
+        {
+            Assert.Equal(3, devices.Calls.Count(call => call == "probe A"));
+        }
+
+        Assert.Equal([7U], driver.Prepared);
+        Assert.Equal([7U], driver.Committed);
+        Assert.DoesNotContain("remove 7", devices.Calls);
+        Assert.DoesNotContain("abort", driver.Calls);
+        devices.AssertClosed();
+    }
+
+    [Theory]
+    [InlineData("address")]
+    [InlineData("number")]
+    [InlineData("type")]
+    [InlineData("serial")]
+    [InlineData("child")]
+    [InlineData("path")]
+    [InlineData("generation")]
+    [InlineData("missing")]
+    [InlineData("query")]
+    [InlineData("writable")]
+    [InlineData("locked")]
+    [InlineData("offline")]
+    public void PreparedDiskRequiresTheSameProtectedAttachment(string change)
+    {
+        using var driver = new Driver();
+        var devices = SafeDisk(driver);
+        devices.Volumes.Clear();
+        driver.OnControl += call =>
+        {
+            if (call != "prepare")
+            {
+                return;
+            }
+
+            var disk = devices.Identity;
+            devices.Identity = change switch
+            {
+                "address" => disk with { Address = new(2, 7) },
+                "number" => disk with { Number = 3 },
+                "type" => disk with { Type = DeviceType.CdRom },
+                "serial" => disk with { Serial = null },
+                _ => disk
+            };
+            switch (change)
+            {
+                case "child":
+                    devices.Target = devices.Target with { Child = 14 };
+                    break;
+                case "path":
+                    devices.Target = devices.Target with { NtPath = "changed" };
+                    break;
+                case "generation":
+                    _ = devices.Table.Submit(() => devices.Disk, default);
+                    break;
+                case "missing":
+                    driver.Missing = true;
+                    break;
+                case "query":
+                    devices.WriteState = (_, _) => throw new IOException("unavailable");
+                    break;
+                case "writable":
+                    devices.WriteState = (_, _) => RemovalState.Writable;
+                    break;
+                case "locked":
+                    devices.WriteState = (_, _) => RemovalState.Locked;
+                    break;
+                case "offline":
+                    devices.WriteState = (_, _) => RemovalState.Offline;
+                    break;
+            }
+        };
+
+        Assert.Throws<IOException>(() => devices.RemoveDeviceSafe(7));
+        Assert.Single(driver.Calls, call => call == "abort");
+        Assert.Empty(driver.Committed);
+        Assert.DoesNotContain("remove 7", devices.Calls);
+        devices.AssertClosed();
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void SkippedVolumeAndFinalCheckBothRequireProtection(int loseProtectionAt)
+    {
+        using var driver = new Driver();
+        var devices = SafeDisk(driver);
+        devices.States["state A"] = RemovalState.Unmounted;
+        var checks = 0;
+        driver.OnControl += call =>
+        {
+            if (call == "prepare")
+            {
+                devices.WriteState = (_, _) => ++checks == loseProtectionAt ? RemovalState.Writable : RemovalState.ReadOnly;
+            }
+        };
+
+        Assert.Throws<IOException>(() => devices.RemoveDeviceSafe(7));
+        Assert.Equal(loseProtectionAt, checks);
+        Assert.Equal(loseProtectionAt + 1, devices.Calls.Count(call => call == "probe A"));
+        Assert.Single(driver.Calls, call => call == "abort");
+        Assert.Empty(driver.Committed);
+        devices.AssertClosed();
     }
 
     private sealed class Service(RemovalTests.Devices devices) : DevioNoneService(4096)
@@ -469,13 +651,18 @@ public sealed class OverlayRemovalTests
             {
                 devices.States.Clear();
             }
+            else if (call == "abort")
+            {
+                devices.OnInspect = () => devices.Calls.Add("revalidate");
+            }
         };
         var error = Assert.Throws<IOException>(() => devices.RemoveDeviceSafe(7));
         Assert.Contains("mounted during removal", error.Message);
         Assert.Equal(3, devices.Calls.Count(call => call == "probe A"));
         Assert.True(devices.Calls.IndexOf("prepare") < devices.Calls.LastIndexOf("probe A"));
         Assert.True(devices.Calls.IndexOf("abort") > devices.Calls.LastIndexOf("probe A"));
-        Assert.Equal(locked ? "online B" : "abort", devices.Calls.Last());
+        Assert.Equal("revalidate", devices.Calls[devices.Calls.IndexOf("abort") + 1]);
+        Assert.Equal(locked ? "online B" : "revalidate", devices.Calls.Last());
         Assert.Empty(driver.Committed);
         Assert.DoesNotContain("remove 7", devices.Calls);
         Assert.True(driver.Owner!.IsClosed);
@@ -514,6 +701,132 @@ public sealed class OverlayRemovalTests
         Assert.True(driver.Owner!.IsClosed);
         Assert.Equal([7U], driver.Prepared);
         Assert.DoesNotContain("remove 7", devices.Calls);
+        devices.AssertClosed();
+    }
+
+    [Theory]
+    [InlineData("cancel")]
+    [InlineData("refused")]
+    [InlineData("lost")]
+    public void RawDiskIsRevalidatedAfterEveryConfirmedWithdrawal(string reason)
+    {
+        using var driver = new Driver
+        {
+            Removal = reason == "refused" ? Response.Refused : Response.Accepted,
+            Fault = reason == "lost" ? "commit" : null,
+            Length = 0
+        };
+        using var cancel = new CancellationTokenSource();
+        var devices = SafeDisk(driver);
+        devices.Volumes.Clear();
+        driver.OnControl += call =>
+        {
+            if (call == "prepare" && reason == "cancel")
+            {
+                cancel.Cancel();
+            }
+            else if (call == "abort")
+            {
+                devices.OnInspect = () => devices.Calls.Add("revalidate");
+            }
+        };
+
+        if (reason == "cancel")
+        {
+            Assert.Throws<OperationCanceledException>(() => devices.RemoveDeviceSafe(7, cancel.Token));
+            Assert.Empty(driver.Committed);
+        }
+        else
+        {
+            var error = Assert.Throws<OverlayPersistenceException>(() => devices.RemoveDeviceSafe(7));
+            Assert.True(error.AbortConfirmed);
+            Assert.Equal([7U], driver.Committed);
+        }
+
+        Assert.Equal(["abort", "revalidate"], devices.Calls.SkipWhile(call => call != "abort"));
+        Assert.DoesNotContain("remove 7", devices.Calls);
+        devices.AssertClosed();
+    }
+
+    [Theory]
+    [InlineData("protected")]
+    [InlineData("child")]
+    [InlineData("path")]
+    [InlineData("extents")]
+    [InlineData("reused")]
+    [InlineData("serial")]
+    public void WithdrawalCannotAuthorizeRestorationOnChangedDisk(string change)
+    {
+        using var driver = new Driver();
+        using var cancel = new CancellationTokenSource();
+        var devices = SafeDisk(driver);
+        driver.OnControl += call =>
+        {
+            if (call == "prepare")
+            {
+                cancel.Cancel();
+            }
+            else if (call == "abort")
+            {
+                switch (change)
+                {
+                    case "protected":
+                        devices.WriteState = (_, _) => RemovalState.ReadOnly;
+                        break;
+                    case "child":
+                        devices.Target = devices.Target with { Child = 14 };
+                        break;
+                    case "path":
+                        devices.Target = devices.Target with { NtPath = "changed" };
+                        break;
+                    case "extents":
+                        devices.ReadExtents = _ => [];
+                        break;
+                    case "reused":
+                        _ = devices.Table.Submit(() => devices.Disk, default);
+                        break;
+                    case "serial":
+                        devices.Identity = devices.Identity with { Serial = "replacement" };
+                        break;
+                }
+            }
+        };
+
+        var errors = Assert.Throws<AggregateException>(() => devices.RemoveDeviceSafe(7, cancel.Token));
+        Assert.IsType<OperationCanceledException>(errors.InnerExceptions[0]);
+        Assert.IsType<IOException>(errors.InnerExceptions[1]);
+        Assert.Single(driver.Calls, call => call == "abort");
+        Assert.Empty(driver.Committed);
+        Assert.Equal("A", Assert.Single(devices.Offline));
+        Assert.DoesNotContain("online A", devices.Calls);
+        Assert.DoesNotContain("remove 7", devices.Calls);
+        devices.AssertClosed();
+    }
+
+    [Fact]
+    public void WithdrawalRequiresOriginalWriteStateEvenForReadOnlyDisk()
+    {
+        using var driver = new Driver();
+        using var cancel = new CancellationTokenSource();
+        var devices = SafeDisk(driver);
+        driver.OnControl += call =>
+        {
+            if (call == "prepare")
+            {
+                cancel.Cancel();
+            }
+            else if (call == "abort")
+            {
+                devices.WriteState = (_, _) => RemovalState.Locked;
+            }
+        };
+
+        var errors = Assert.Throws<AggregateException>(() => devices.RemoveDeviceSafe(8, cancel.Token));
+        Assert.IsType<OperationCanceledException>(errors.InnerExceptions[0]);
+        Assert.IsType<IOException>(errors.InnerExceptions[1]);
+        Assert.Single(driver.Calls, call => call == "abort");
+        Assert.Empty(driver.Committed);
+        Assert.DoesNotContain("remove 8", devices.Calls);
         devices.AssertClosed();
     }
 
@@ -591,6 +904,7 @@ public sealed class OverlayRemovalTests
     [InlineData("prepare")]
     [InlineData("path")]
     [InlineData("abort")]
+    [InlineData("transient")]
     public void IdentityChangesPreventRollbackToReplacement(string when)
     {
         using var driver = new Driver { Removal = Response.Indeterminate };
@@ -600,15 +914,20 @@ public sealed class OverlayRemovalTests
             devices.Identity = devices.Identity with { Serial = "different" };
         }
 
+        var original = devices.Target;
         driver.OnControl += call =>
         {
             if (call == when)
             {
                 _ = devices.Table.Submit(() => devices.Disk, default);
             }
-            else if (call == "prepare" && when == "path")
+            else if (call == "prepare" && when is "path" or "transient")
             {
                 devices.Target = new(25, "replacement");
+            }
+            else if (call == "abort" && when == "transient")
+            {
+                devices.Target = original;
             }
         };
         var error = Assert.Throws<AggregateException>(() => devices.RemoveDeviceSafe(7));

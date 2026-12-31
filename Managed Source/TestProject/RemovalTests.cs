@@ -42,6 +42,7 @@ public sealed class RemovalTests
         protected override AdapterAssignments Assignments => Table;
         internal Action<string>? OnOperation { get; set; }
         internal Action? OnInspect { get; set; }
+        internal Func<uint, RemovalState, RemovalState>? WriteState { get; set; }
         internal Func<uint, DeviceProperties?>? Reply { get; set; }
         internal HashSet<string> Offline { get; } = [];
         private readonly Dictionary<string, SafeFileHandle> locks = [];
@@ -70,13 +71,18 @@ public sealed class RemovalTests
         internal RemovalPath Target { get; set; } = new(13, "pdo");
         internal int Inspections { get; private set; }
 
-        protected override RemovalDisk Inspect(uint number, out RemovalPath path)
+        protected override RemovalDisk Inspect(uint number, out RemovalPath path, out RemovalState writeState)
         {
             Inspections++;
             OnInspect?.Invoke();
             path = Target;
-            return number == Disk.DeviceNumber ? Identity : new(new(1, number), number, DeviceType.Disk, "other", false);
+            var disk = number == Disk.DeviceNumber ? Identity : new(new(1, number), number, DeviceType.Disk, "other", false);
+            var original = disk.Writable ? RemovalState.Writable : RemovalState.ReadOnly;
+            writeState = WriteState?.Invoke(number, original) ?? original;
+            return disk with { Writable = writeState == RemovalState.Writable };
         }
+
+        internal RemovalDisk InspectDisk(uint number) => Inspect(number, out _, out _);
 
         protected override IReadOnlyDictionary<string, DiskExtent[]> Snapshot(RemovalDisk disk)
         {

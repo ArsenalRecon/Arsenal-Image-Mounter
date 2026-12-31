@@ -763,7 +763,7 @@ public class ScsiAdapter : DeviceObject
             var disk = OpenRemovalDisk(number, out var path, access);
             try
             {
-                return new(disk, disk.SafeFileHandle, Identify(disk, number), path);
+                return new(disk, disk.SafeFileHandle, Identify(disk, number, out _), path);
             }
             catch
             {
@@ -793,7 +793,7 @@ public class ScsiAdapter : DeviceObject
 
         protected override AdapterAssignments Assignments => assignments.GetOrAdd(adapter.DeviceInstance, static _ => new());
 
-        private static RemovalDisk Identify(DiskDevice disk, uint number)
+        private static RemovalDisk Identify(DiskDevice disk, uint number, out RemovalState writeState)
         {
             if (disk.ScsiAddress is not { } address || address.DWordDeviceNumber != number
                 || disk.StorageDeviceNumber is not { } storage || storage.DeviceType is not (DeviceType.Disk or DeviceType.CdRom))
@@ -801,9 +801,11 @@ public class ScsiAdapter : DeviceObject
                 throw new IOException($"Cannot verify the storage identity of device {number:X6}.");
             }
 
-            var writable = storage.DeviceType == DeviceType.Disk
-                && NativeFileIO.GetRemovalWriteState(disk.SafeFileHandle) == RemovalState.Writable;
-            return new(address, storage.DeviceNumber, storage.DeviceType, disk.StorageStandardProperties?.SerialNumber, writable);
+            writeState = storage.DeviceType == DeviceType.Disk
+                ? NativeFileIO.GetRemovalWriteState(disk.SafeFileHandle)
+                : RemovalState.ReadOnly;
+            return new(address, storage.DeviceNumber, storage.DeviceType, disk.StorageStandardProperties?.SerialNumber,
+                       writeState == RemovalState.Writable);
         }
 
         // Use the strict child lookup for both opens. The general OpenDevice path
@@ -816,17 +818,17 @@ public class ScsiAdapter : DeviceObject
             return new($@"\\?\{name}", access);
         }
 
-        protected override RemovalDisk Inspect(uint number, out RemovalPath path)
+        protected override RemovalDisk Inspect(uint number, out RemovalPath path, out RemovalState writeState)
         {
             using var disk = OpenRemovalDisk(number, out path);
-            return Identify(disk, number);
+            return Identify(disk, number, out writeState);
         }
 
         protected override IReadOnlyDictionary<string, DiskExtent[]> Snapshot(RemovalDisk disk)
         {
             var number = disk.Address.DWordDeviceNumber;
             using var current = OpenRemovalDisk(number, out _);
-            if (Identify(current, number) != disk)
+            if (Identify(current, number, out _) != disk)
             {
                 throw new IOException($"Device {number:X6} changed before volume discovery.");
             }
