@@ -16,6 +16,12 @@
 
 #include <common.h>
 
+#ifdef AIMWRFLTR_OVERLAY_REGISTRATION
+#include <wdmsec.h>
+#include "overlaybinding.inl"
+#include "ownerdevice.inl"
+#endif
+
 #if DBG
 #pragma warning(disable: 28175)
 #endif
@@ -300,6 +306,7 @@ STATUS_SUCCESS if successful
     //
 
     DriverObject->MajorFunction[IRP_MJ_CREATE] = AIMWrFltrCreate;
+    DriverObject->MajorFunction[IRP_MJ_CLEANUP] = AIMWrFltrCleanup;
 
     DriverObject->MajorFunction[IRP_MJ_READ] = AIMWrFltrRead;
     DriverObject->MajorFunction[IRP_MJ_WRITE] = AIMWrFltrWrite;
@@ -309,6 +316,14 @@ STATUS_SUCCESS if successful
     DriverObject->MajorFunction[IRP_MJ_FLUSH_BUFFERS] = AIMWrFltrFlushBuffers;
 
     DriverObject->MajorFunction[IRP_MJ_PNP] = AIMWrFltrPnp;
+
+#ifdef AIMWRFLTR_OVERLAY_REGISTRATION
+    for (ulIndex = 0; ulIndex <= IRP_MJ_MAXIMUM_FUNCTION; ++ulIndex)
+    {
+        AIMWrFltrDiskDispatch[ulIndex] = DriverObject->MajorFunction[ulIndex];
+        DriverObject->MajorFunction[ulIndex] = AIMWrFltrDispatch;
+    }
+#endif
 
     DriverObject->DriverExtension->AddDevice = AIMWrFltrAddDevice;
 
@@ -959,6 +974,10 @@ AIMWrFltrAddDevice(IN PDRIVER_OBJECT DriverObject,
     UNICODE_STRING diff_device_path = { 0 };
     PSRB_IMSCSI_CREATE_DATA create_data = NULL;
     HANDLE diff_device_handle = NULL;
+#ifdef AIMWRFLTR_OVERLAY_REGISTRATION
+    IMSCSI_OVERLAY_BINDING binding = {};
+    bool probed = false;
+#endif
 
     // Query SCSI address
 #pragma warning(suppress: 28175)
@@ -994,6 +1013,11 @@ AIMWrFltrAddDevice(IN PDRIVER_OBJECT DriverObject,
         create_data->Fields.DeviceNumber.PathId = scsi_address.PathId;
         create_data->Fields.DeviceNumber.TargetId = scsi_address.TargetId;
         create_data->Fields.DeviceNumber.Lun = scsi_address.Lun;
+#ifdef AIMWRFLTR_OVERLAY_REGISTRATION
+        // Capture the incarnation BEFORE obtaining the legacy handle.
+        probed = AIMWrFltrProbeBinding(PhysicalDeviceObject, scsi_address.PortNumber,
+            create_data->Fields.DeviceNumber.LongNumber, binding);
+#endif
 
         IO_STATUS_BLOCK io_status;
 
@@ -1294,6 +1318,14 @@ AIMWrFltrAddDevice(IN PDRIVER_OBJECT DriverObject,
         }
     }
 
+#ifdef AIMWRFLTR_OVERLAY_REGISTRATION
+    if (probed)
+    {
+        AIMWrFltrRegisterBinding(device_extension, binding);
+        AIMWrFltrPublishOwnerDevice(DriverObject, device_extension);
+    }
+#endif
+
     //
     // default to DO_POWER_PAGABLE
     //
@@ -1444,8 +1476,7 @@ NTSTATUS
 
 #endif
 
-        device_extension->SurpriseRemoveDeviceSent = true;
-        device_extension->ShutdownThread = true;
+        AIMWrFltrBeginRemoval(device_extension, true);
 
         status = AIMWrFltrSendToNextDriver(DeviceObject, Irp);
 
@@ -1601,7 +1632,7 @@ Status of removing the device
 
     PDEVICE_EXTENSION device_extension = (PDEVICE_EXTENSION)DeviceObject->DeviceExtension;
 
-    device_extension->ShutdownThread = true;
+    AIMWrFltrBeginRemoval(device_extension, false);
 
     KdPrint((__FUNCTION__ ": Waiting for remove lock completion.\n"));
 
@@ -1610,6 +1641,10 @@ Status of removing the device
     // have completed
     //
     IoReleaseRemoveLockAndWait(&device_extension->RemoveLock, Irp);
+#ifdef AIMWRFLTR_OVERLAY_REGISTRATION
+    AIMWrFltrDeleteOwnerDevice(device_extension);
+    device_extension->Binding.Release();
+#endif
 
     //
     // Forward the Removal Irp below as per the DDK

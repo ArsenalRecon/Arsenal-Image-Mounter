@@ -20,8 +20,8 @@ const ULONG major_version = 1UL;
 
 const ULONG minor_version = 0UL;
 
-// Header I/O is serialized by AddDevice, the initialization event and
-// finally worker rundown. No payload request uses this buffer.
+// Only open, initialization, a drained save and terminal rundown use
+// this buffer. Payload requests use separate scratch space.
 static NTSTATUS
 AIMWrFltrReadHeaderSector(PDEVICE_EXTENSION DeviceExtension, bool Opening)
 {
@@ -75,7 +75,7 @@ AIMWrFltrReadHeaderSector(PDEVICE_EXTENSION DeviceExtension, bool Opening)
 }
 
 static NTSTATUS
-AIMWrFltrWriteHeaderSector(PDEVICE_EXTENSION DeviceExtension)
+AIMWrFltrWriteHeaderSector(PDEVICE_EXTENSION DeviceExtension, PULONG Step = NULL)
 {
     ULONG length = DeviceExtension->DiffDeviceSectorSize;
     PUCHAR buffer = DeviceExtension->DiffHeaderBuffer;
@@ -84,6 +84,10 @@ AIMWrFltrWriteHeaderSector(PDEVICE_EXTENSION DeviceExtension)
     // refresh the suffix (which can include private data) before saving.
     if (length > sizeof(AIMWRFLTR_VBR) && DeviceExtension->Statistics.Initialized)
     {
+        if (Step != NULL)
+        {
+            *Step = AIMWRFLTR_STEP_READ_HEADER;
+        }
         NTSTATUS status = AIMWrFltrReadHeaderSector(DeviceExtension, false);
         if (!NT_SUCCESS(status))
         {
@@ -91,6 +95,10 @@ AIMWrFltrWriteHeaderSector(PDEVICE_EXTENSION DeviceExtension)
         }
     }
 
+    if (Step != NULL)
+    {
+        *Step = AIMWRFLTR_STEP_WRITE_HEADER;
+    }
     RtlCopyMemory(buffer, DeviceExtension->Statistics.DiffDeviceVbr.Raw.Bytes,
         sizeof(AIMWRFLTR_VBR));
 
@@ -107,54 +115,117 @@ AIMWrFltrWriteHeaderSector(PDEVICE_EXTENSION DeviceExtension)
     return status;
 }
 
-NTSTATUS
-AIMWrFltSaveDiffHeader(IN PDEVICE_EXTENSION DeviceExtension)
+// The same aligned transfers serve live preparation and terminal cleanup.
+// Callers select terminal fallback unless a confirmed preparation
+// remained closed to all mutations through normal removal.
+static NTSTATUS
+AIMWrFltrWriteDiffMetadata(PDEVICE_EXTENSION DeviceExtension, bool Terminal,
+    ULONG& Step)
 {
-    LARGE_INTEGER offset = { 0 };
-    IO_STATUS_BLOCK io_status = { 0 };
+    if (!Terminal && !DeviceExtension->DiffMetadataDirty)
+    {
+        return STATUS_SUCCESS;
+    }
 
-    NTSTATUS status = AIMWrFltrWriteHeaderSector(DeviceExtension);
+    NTSTATUS status = AIMWrFltrWriteHeaderSector(DeviceExtension, &Step);
     if (!NT_SUCCESS(status))
     {
-        if (!DeviceExtension->Statistics.DelayWriteFailed)
-        {
-            DeviceExtension->Statistics.LastErrorCode = status;
-        }
-        DbgPrint(__FUNCTION__ ": Error writing diff file header: %#x\n", status);
+        DbgPrint(__FUNCTION__ ": Error saving diff file header: %#x\n", status);
         return status;
     }
 
-    offset.QuadPart =
-        DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.OffsetToAllocationTable;
-
-    ULONG alloc_table_size = (ULONG)DeviceExtension->Statistics.
-        DiffDeviceVbr.Fields.Head.AllocationTableBlocks << DIFF_BLOCK_BITS;
-
+    Step = AIMWRFLTR_STEP_WRITE_TABLE;
+    LARGE_INTEGER offset = { 0 };
+    IO_STATUS_BLOCK io_status = { 0 };
+    const AIMWRFLTR_VBR_HEAD_FIELDS& head = DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head;
+    offset.QuadPart = head.OffsetToAllocationTable;
+    ULONG bytes = (ULONG)head.AllocationTableBlocks << DIFF_BLOCK_BITS;
     status = AIMWrFltrSynchronousReadWrite(
-        DeviceExtension->DiffDeviceObject,
-        DeviceExtension->DiffFileObject,
-        IRP_MJ_WRITE,
-        (PVOID)DeviceExtension->AllocationTable,
-        alloc_table_size,
-        &offset,
-        NULL,
-        &io_status);
+        DeviceExtension->DiffDeviceObject, DeviceExtension->DiffFileObject,
+        IRP_MJ_WRITE, (PVOID)DeviceExtension->AllocationTable, bytes,
+        &offset, NULL, &io_status);
 
-    if (NT_SUCCESS(status) && io_status.Information != alloc_table_size)
+    if (NT_SUCCESS(status) && io_status.Information != bytes)
     {
         status = STATUS_DEVICE_DATA_ERROR;
     }
     if (!NT_SUCCESS(status))
     {
-        if (!DeviceExtension->Statistics.DelayWriteFailed)
-        {
-            DeviceExtension->Statistics.LastErrorCode = status;
-        }
         DbgPrint(__FUNCTION__ ": Error writing diff allocation table: %#x\n", status);
-        return status;
+    }
+    return status;
+}
+
+// Both live save and terminal cleanup use the synchronous backing handle.
+// Require an exact success from the call and its completion status.
+static NTSTATUS
+AIMWrFltrFlushDiffFile(HANDLE File)
+{
+    IO_STATUS_BLOCK io_status = { 0 };
+    NTSTATUS status = ZwFlushBuffersFile(File, &io_status);
+    if (status == STATUS_SUCCESS)
+    {
+        status = io_status.Status;
+    }
+    return NT_SUCCESS(status) && status != STATUS_SUCCESS ? STATUS_DEVICE_DATA_ERROR : status;
+}
+
+// Worker only, after draining all earlier mutations and excluding new
+// ones. Run at PASSIVE_LEVEL with special kernel APCs enabled and no
+// spin lock held. The result covers this attempt only. Never infer a
+// saved overlay from clean metadata or a previous statistics snapshot.
+NTSTATUS
+AIMWrFltrSaveDiffDevice(PDEVICE_EXTENSION DeviceExtension, PULONG FailedOperation)
+{
+    AIMWRFLTR_DEVICE_STATISTICS& stats = DeviceExtension->Statistics;
+    *FailedOperation = AIMWRFLTR_STEP_INITIALIZE;
+    if (!NT_SUCCESS(DeviceExtension->DiffInitializationError))
+    {
+        return DeviceExtension->DiffInitializationError;
+    }
+    if (stats.DelayWriteFailed)
+    {
+        *FailedOperation = AIMWRFLTR_STEP_DELAYED_WRITE;
+        return NT_SUCCESS(stats.LastErrorCode) ? STATUS_DEVICE_DATA_ERROR : stats.LastErrorCode;
+    }
+    if (!stats.Initialized && !NT_SUCCESS(stats.LastErrorCode))
+    {
+        // Length discovery can fail before the target starts, without
+        // latching a permanent DiffInitializationError.
+        return stats.LastErrorCode;
+    }
+    if (!stats.IsProtected || !stats.Initialized || !DeviceExtension->AllocationTable ||
+        !DeviceExtension->DiffHeaderBuffer || !DeviceExtension->DiffDeviceHandle ||
+        !DeviceExtension->DiffDeviceObject || !DeviceExtension->DiffFileObject)
+    {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (stats.IgnoreFlushBuffers || (DeviceExtension->DiffFileObject->Flags & FO_DELETE_ON_CLOSE))
+    {
+        return STATUS_INVALID_DEVICE_STATE;
     }
 
-    return STATUS_SUCCESS;
+    NTSTATUS status = AIMWrFltrWriteDiffMetadata(DeviceExtension, false, *FailedOperation);
+    if (NT_SUCCESS(status))
+    {
+        // An existing block can have new payload without a mapping change.
+        *FailedOperation = AIMWRFLTR_STEP_FLUSH;
+        status = AIMWrFltrFlushDiffFile(DeviceExtension->DiffDeviceHandle);
+    }
+
+    // Clear the dirty flag only after the backing flush. A retry must
+    // be able to replay even a short table write.
+    if (status == STATUS_SUCCESS)
+    {
+        DeviceExtension->DiffMetadataDirty = false;
+        *FailedOperation = AIMWRFLTR_STEP_NONE;
+    }
+    else if (NT_SUCCESS(status))
+    {
+        status = STATUS_DEVICE_DATA_ERROR;
+    }
+    stats.LastErrorCode = status;
+    return status;
 }
 
 NTSTATUS
@@ -197,6 +268,22 @@ AIMWrFltrCleanupDevice(IN PDEVICE_EXTENSION DeviceExtension)
         DeviceExtension->WorkerThread = NULL;
     }
 
+    // Only the adapter handoff leaves a confirmed ID without an owner.
+    // Legacy, abandoned and surprise removals always use the fallback.
+    AIMWRFLTR_PREPARATION_STATE& state = DeviceExtension->Preparation;
+    ASSERT(!state.Queued && !state.DirectMutations);
+    bool confirmed = DeviceExtension->ShutdownThread &&
+        !DeviceExtension->SurpriseRemoveDeviceSent && state.AttachmentId &&
+        state.PreparationId && !state.Owner && !DeviceExtension->DiffMetadataDirty &&
+        !DeviceExtension->Statistics.DelayWriteFailed &&
+        NT_SUCCESS(DeviceExtension->DiffInitializationError);
+    if (state.Owner)
+    {
+        ASSERT(state.PreparationId);
+        ObDereferenceObject(state.Owner);
+    }
+    state = {};
+
     NTSTATUS status = DeviceExtension->DiffInitializationError;
     if (DeviceExtension->DiffDeviceHandle == NULL && NT_SUCCESS(status))
     {
@@ -216,10 +303,14 @@ AIMWrFltrCleanupDevice(IN PDEVICE_EXTENSION DeviceExtension)
 
         // All retained writes have drained. A live save attempt never
         // relinquishes the mappings. Only terminal cleanup releases them.
-        NTSTATUS save_status = AIMWrFltSaveDiffHeader(DeviceExtension);
-        if (NT_SUCCESS(status))
+        if (!confirmed)
         {
-            status = save_status;
+            ULONG step = AIMWRFLTR_STEP_NONE;
+            NTSTATUS save_status = AIMWrFltrWriteDiffMetadata(DeviceExtension, true, step);
+            if (NT_SUCCESS(status))
+            {
+                status = save_status;
+            }
         }
         DeviceExtension->Statistics.Initialized = FALSE;
     }
@@ -252,9 +343,12 @@ AIMWrFltrCleanupDevice(IN PDEVICE_EXTENSION DeviceExtension)
 
     if (DeviceExtension->DiffDeviceHandle != NULL)
     {
-        IO_STATUS_BLOCK io_status = { 0 };
-        NTSTATUS flush_status = ZwFlushBuffersFile(DeviceExtension->DiffDeviceHandle, &io_status);
+        NTSTATUS flush_status = AIMWrFltrFlushDiffFile(DeviceExtension->DiffDeviceHandle);
         NTSTATUS close_status = ZwClose(DeviceExtension->DiffDeviceHandle);
+        if (!NT_SUCCESS(flush_status) || !NT_SUCCESS(close_status))
+        {
+            DbgPrint(__FUNCTION__ ": Final overlay flush %#x, close %#x\n", flush_status, close_status);
+        }
         DeviceExtension->DiffDeviceHandle = NULL;
         if (NT_SUCCESS(status))
         {

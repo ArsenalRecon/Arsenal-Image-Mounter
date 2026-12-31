@@ -33,9 +33,11 @@ public sealed class RemovalTests
         return NativeFileIO.ParseVolumeExtents(buffer);
     }
 
-    private sealed class Devices : DeviceRemoval
+    internal sealed class Devices : DeviceRemoval
     {
-        internal DeviceProperties Disk { get; } = new(7, 34 << 20, 4096, 0, DeviceFlags.TypeVM, null, null);
+        internal DeviceProperties Disk { get; init; } = new(7, 34 << 20, 4096, 0, DeviceFlags.TypeVM, null, null);
+        internal IOverlayRemovalTransport? Transport { get; set; }
+        protected override IOverlayRemovalTransport? OverlayTransport => Transport;
         internal AdapterAssignments Table { get; } = new();
         protected override AdapterAssignments Assignments => Table;
         internal Action<string>? OnOperation { get; set; }

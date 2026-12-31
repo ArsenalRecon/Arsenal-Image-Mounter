@@ -46,6 +46,7 @@ AIMWrFltrDeviceWorkerThread(PVOID Context)
 
         // Pick next request in queue
         request = device_extension->ListHead.Flink;
+        bool preparing = AIMWrFltrClaimPreparationLocked(device_extension, request);
 
         AIMWrFltrReleaseLock(&lock_handle, &lowest_assumed_irql);
 
@@ -95,7 +96,13 @@ AIMWrFltrDeviceWorkerThread(PVOID Context)
 
         PCACHED_IRP cached_irp = CONTAINING_RECORD(request, CACHED_IRP, ListEntry);
 
-        if (device_extension->ShutdownThread &&
+        if (preparing)
+        {
+            NTSTATUS status = AIMWrFltrRunPreparation(device_extension, cached_irp);
+            cached_irp->Irp->IoStatus.Status = status;
+            IoCompleteRequest(cached_irp->Irp, IO_NO_INCREMENT);
+        }
+        else if (device_extension->ShutdownThread &&
             (device_extension->DiffFileObject->Flags & FO_DELETE_ON_CLOSE) != 0)
         {
             if (cached_irp->Irp != NULL)
@@ -129,11 +136,7 @@ AIMWrFltrDeviceWorkerThread(PVOID Context)
                         DbgBreakPoint();
 #endif
 
-                    if (!device_extension->Statistics.DelayWriteFailed)
-                    {
-                        device_extension->Statistics.LastErrorCode = status;
-                        device_extension->Statistics.DelayWriteFailed = TRUE;
-                    }
+                    AIMWrFltrRecordDelayedWriteFailure(device_extension, status);
 
                     DbgPrint(__FUNCTION__ ": Delayed write failed: 0x%X\n",
                         status);
@@ -150,6 +153,7 @@ AIMWrFltrDeviceWorkerThread(PVOID Context)
                 status = AIMWrFltrDeferredFlushBuffers(device_extension, cached_irp);
                 break;
 
+            case IRP_MJ_INTERNAL_DEVICE_CONTROL:
             case IRP_MJ_DEVICE_CONTROL:
                 switch (io_stack->Parameters.DeviceIoControl.IoControlCode)
                 {

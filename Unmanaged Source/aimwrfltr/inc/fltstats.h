@@ -146,6 +146,230 @@ typedef LONG NTSTATUS, *PNTSTATUS;
 #define IOCTL_AIMWRFLTR_WRITE_LOG_DATA          CTL_CODE(IOCTL_AIMWRFLTR_BASE, 0xD05UL, METHOD_IN_DIRECT, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 
 //
+// Owner negotiation v1. After a disk QUERY returns READY, open
+// AIMWRFLTR_OWNER_PATH followed by the attachment ID as 16 uppercase
+// hexadecimal digits (no 0x). Use read/write access. BIND_OWNER is a
+// one-time buffered exchange on this control open. Both lengths must
+// equal Size. DiskHandle is a read/write physical disk handle in the
+// issuing process, zero-extended from its low 32 bits. The driver takes
+// no lasting reference to it. Only a complete matching reply with the
+// handle cleared allows use of the control. On uncertainty close it.
+// Never fall back to preparing directly on a disk.
+//
+#define AIMWRFLTR_OWNER_NAME                    L"AIMWrFltrOwner-"
+#define AIMWRFLTR_OWNER_PATH                    L"\\\\?\\GLOBALROOT\\Device\\" AIMWRFLTR_OWNER_NAME
+#define IOCTL_AIMWRFLTR_BIND_OWNER              CTL_CODE(IOCTL_AIMWRFLTR_BASE, 0xD08UL, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define AIMWRFLTR_OWNER_VERSION                 1UL
+
+typedef struct _AIMWRFLTR_OWNER_BINDING
+{
+    ULONG Size;
+    ULONG Version;
+    ULONGLONG AttachmentId;
+    ULONGLONG DiskHandle;
+} AIMWRFLTR_OWNER_BINDING, *PAIMWRFLTR_OWNER_BINDING;
+
+FORCEINLINE
+BOOLEAN AIMWrFltrOwnerBound(const AIMWRFLTR_OWNER_BINDING* Request,
+    NTSTATUS TransportStatus, ULONG BytesReturned, const AIMWRFLTR_OWNER_BINDING* Reply)
+{
+    return Request && Request->Size == sizeof(*Request) &&
+        Request->Version == AIMWRFLTR_OWNER_VERSION && Request->AttachmentId &&
+        Request->DiskHandle && Request->DiskHandle < 0xFFFFFFFFUL &&
+        TransportStatus == 0 && BytesReturned == sizeof(*Reply) && Reply &&
+        Reply->Size == Request->Size && Reply->Version == Request->Version &&
+        Reply->AttachmentId == Request->AttachmentId && !Reply->DiskHandle;
+}
+
+//
+// One METHOD_BUFFERED request/reply. Both lengths and Size must be exactly
+// sizeof(AIMWRFLTR_PREPARATION). Query the disk for discovery. Use the
+// bound owner for PREPARE and ABORT. Zero Result, FailedOperation and
+// Status on input. No pointers, native-sized fields, C++ enums or
+// changes to the statistics ABI.
+//
+// QUERY takes zero IDs and never initializes or writes the overlay. READY
+// returns a nonzero attachment ID. PREPARE echoes it with PreparationId=0.
+// Only a full PREPARED reply with matching version, operation, attachment,
+// nonzero preparation ID and STATUS_SUCCESS confirms a save. ABORT echoes
+// both IDs on the same open. IDs are opaque and must not be reused across
+// attachments or attempts. The IDs do not authorize a different open.
+//
+// Invalid requests fail the IOCTL without output (STATUS_REVISION_MISMATCH
+// for an unknown version). An old stack can reject a valid QUERY with
+// STATUS_INVALID_DEVICE_REQUEST or STATUS_NOT_SUPPORTED. Never interpret
+// other transport errors, cancellation, short replies or an error from a
+// negotiated operation as legacy support. FAILED carries the original
+// NTSTATUS and failing step even when DeviceIoControl itself succeeds.
+//
+#define IOCTL_AIMWRFLTR_PREPARATION             CTL_CODE(IOCTL_AIMWRFLTR_BASE, 0xD06UL, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+
+#define AIMWRFLTR_PREPARATION_VERSION           1UL
+
+#define AIMWRFLTR_QUERY                         1UL
+#define AIMWRFLTR_PREPARE                       2UL
+#define AIMWRFLTR_ABORT                         3UL
+
+#define AIMWRFLTR_RESULT_UNAVAILABLE            1UL
+#define AIMWRFLTR_RESULT_DISPOSABLE             2UL
+#define AIMWRFLTR_RESULT_READY                  3UL
+#define AIMWRFLTR_RESULT_BUSY                   4UL
+#define AIMWRFLTR_RESULT_PREPARED               5UL
+#define AIMWRFLTR_RESULT_ABORTED                6UL
+#define AIMWRFLTR_RESULT_FAILED                 7UL
+
+#define AIMWRFLTR_STEP_NONE                     0UL
+#define AIMWRFLTR_STEP_INITIALIZE               1UL
+#define AIMWRFLTR_STEP_DELAYED_WRITE            2UL
+#define AIMWRFLTR_STEP_READ_HEADER              3UL
+#define AIMWRFLTR_STEP_WRITE_HEADER             4UL
+#define AIMWRFLTR_STEP_WRITE_TABLE              5UL
+#define AIMWRFLTR_STEP_FLUSH                    6UL
+
+typedef struct _AIMWRFLTR_PREPARATION
+{
+    ULONG Size;
+    ULONG Version;
+    ULONG Operation;
+    ULONG Result;
+    ULONGLONG AttachmentId;
+    ULONGLONG PreparationId;
+    ULONG FailedOperation;
+    NTSTATUS Status;
+} AIMWRFLTR_PREPARATION, *PAIMWRFLTR_PREPARATION;
+
+//
+// Confirmed removal is opt-in and targets one disk. It never uses the
+// legacy adapter remove command. After BIND_OWNER, use that control open
+// for REMOVE_QUERY, PREPARE and REMOVE_COMMIT, in order.
+// Only proceed after READY, REMOVE_SUPPORTED and PREPARED respectively.
+// Keep the control and adapter opens valid through the decision.
+//
+// METHOD_BUFFERED, exactly sizeof(AIMWRFLTR_CONFIRMED_REMOVE) each way.
+// DeviceNumber is the 24-bit path/target/LUN, never IMSCSI_ALL_DEVICES.
+// AdapterHandle is the caller's read/write adapter handle, zero-extended
+// from its low 32 bits on all architectures. No pointers or kernel handles.
+// QUERY echoes the attachment returned by PREPARATION QUERY and sets
+// PreparationId to zero. COMMIT echoes both IDs from the save receipt.
+// Neither IDs nor a device number confer access. Zero Result and Status
+// on input. A complete reply echoes all inputs except AdapterHandle,
+// which is cleared, and returns Result and Status.
+//
+// Only an initial capability query can identify a legacy stack by
+// STATUS_INVALID_DEVICE_REQUEST or STATUS_NOT_SUPPORTED without output.
+// Never retry COMMIT by number. A matching REFUSED means this request did
+// not commit and carries the original failure. It does not undo a prior
+// decision. An uncertain outcome requires independent recovery checks.
+//
+#define IOCTL_AIMWRFLTR_CONFIRMED_REMOVE        CTL_CODE(IOCTL_AIMWRFLTR_BASE, 0xD07UL, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+
+#define AIMWRFLTR_REMOVE_VERSION                1UL
+
+#define AIMWRFLTR_REMOVE_QUERY                  1UL
+#define AIMWRFLTR_REMOVE_COMMIT                 2UL
+
+#define AIMWRFLTR_REMOVE_UNSUPPORTED            1UL
+#define AIMWRFLTR_REMOVE_SUPPORTED              2UL
+#define AIMWRFLTR_REMOVE_REFUSED                3UL
+#define AIMWRFLTR_REMOVE_ACCEPTED               4UL
+#define AIMWRFLTR_REMOVE_INDETERMINATE          5UL
+
+typedef struct _AIMWRFLTR_CONFIRMED_REMOVE
+{
+    ULONG Size;
+    ULONG Version;
+    ULONG Operation;
+    ULONG DeviceNumber;
+    ULONGLONG AttachmentId;
+    ULONGLONG PreparationId;
+    ULONGLONG AdapterHandle;
+    ULONG Result;
+    NTSTATUS Status;
+} AIMWRFLTR_CONFIRMED_REMOVE, *PAIMWRFLTR_CONFIRMED_REMOVE;
+
+FORCEINLINE
+BOOLEAN AIMWrFltrValidRemoveRequest(const AIMWRFLTR_CONFIRMED_REMOVE* Request)
+{
+    return Request != NULL && Request->Size == sizeof(*Request) &&
+        Request->Version == AIMWRFLTR_REMOVE_VERSION &&
+        !Request->Result && !Request->Status && Request->AttachmentId != 0 &&
+        Request->DeviceNumber < 0x00FFFFFFUL &&
+        Request->AdapterHandle != 0 && Request->AdapterHandle < 0xFFFFFFFFUL &&
+        ((Request->Operation == AIMWRFLTR_REMOVE_QUERY && !Request->PreparationId) ||
+            (Request->Operation == AIMWRFLTR_REMOVE_COMMIT && Request->PreparationId));
+}
+
+//
+// Compare against an independent copy of the input. Supply zero transport
+// status only for a successful, completed call. Preserve transport errors
+// separately. A short, failed or mismatched exchange proves no decision.
+//
+FORCEINLINE
+ULONG AIMWrFltrRemoveResult(const AIMWRFLTR_CONFIRMED_REMOVE* Request,
+    NTSTATUS TransportStatus, ULONG BytesReturned,
+    const AIMWRFLTR_CONFIRMED_REMOVE* Reply)
+{
+    if (!AIMWrFltrValidRemoveRequest(Request))
+    {
+        return AIMWRFLTR_REMOVE_INDETERMINATE;
+    }
+    // STATUS_INVALID_DEVICE_REQUEST and STATUS_NOT_SUPPORTED. User-mode
+    // consumers need not include ntstatus.h to use the shared header.
+    if (Request->Operation == AIMWRFLTR_REMOVE_QUERY && !BytesReturned &&
+        (TransportStatus == (NTSTATUS)0xC0000010L || TransportStatus == (NTSTATUS)0xC00000BBL))
+    {
+        return AIMWRFLTR_REMOVE_UNSUPPORTED;
+    }
+
+    if (TransportStatus != 0 || BytesReturned != sizeof(*Reply) || Reply == NULL ||
+        Reply->Size != Request->Size || Reply->Version != Request->Version ||
+        Reply->Operation != Request->Operation || Reply->DeviceNumber != Request->DeviceNumber ||
+        Reply->AttachmentId != Request->AttachmentId || Reply->PreparationId != Request->PreparationId ||
+        Reply->AdapterHandle != 0)
+    {
+        return AIMWRFLTR_REMOVE_INDETERMINATE;
+    }
+
+    if (Reply->Status == 0)
+    {
+        if (Request->Operation == AIMWRFLTR_REMOVE_QUERY &&
+            (Reply->Result == AIMWRFLTR_REMOVE_SUPPORTED || Reply->Result == AIMWRFLTR_REMOVE_UNSUPPORTED))
+        {
+            return Reply->Result;
+        }
+        if (Request->Operation == AIMWRFLTR_REMOVE_COMMIT && Reply->Result == AIMWRFLTR_REMOVE_ACCEPTED)
+        {
+            return AIMWRFLTR_REMOVE_ACCEPTED;
+        }
+    }
+
+    return Reply->Status < 0 && Reply->Result == AIMWRFLTR_REMOVE_REFUSED ?
+        AIMWRFLTR_REMOVE_REFUSED : AIMWRFLTR_REMOVE_INDETERMINATE;
+}
+
+//
+// After refusal or an indeterminate COMMIT, send ABORT with both IDs
+// on the original bound control open. Compare its reply with a saved copy
+// of the COMMIT input. A complete match proves only that this reservation
+// was withdrawn before acceptance. Independently revalidate the running
+// disk and volume ownership before rollback. Never restore on uncertainty,
+// even if a subsequent query reports READY or the device number is free.
+//
+FORCEINLINE
+BOOLEAN AIMWrFltrAbortConfirmed(const AIMWRFLTR_CONFIRMED_REMOVE* Attempt,
+    NTSTATUS TransportStatus, ULONG BytesReturned,
+    const AIMWRFLTR_PREPARATION* Reply)
+{
+    return AIMWrFltrValidRemoveRequest(Attempt) &&
+        Attempt->Operation == AIMWRFLTR_REMOVE_COMMIT &&
+        TransportStatus == 0 && BytesReturned == sizeof(*Reply) && Reply != NULL &&
+        Reply->Size == sizeof(*Reply) && Reply->Version == AIMWRFLTR_PREPARATION_VERSION &&
+        Reply->Operation == AIMWRFLTR_ABORT && Reply->Result == AIMWRFLTR_RESULT_ABORTED &&
+        Reply->AttachmentId == Attempt->AttachmentId && Reply->PreparationId == Attempt->PreparationId &&
+        Reply->FailedOperation == AIMWRFLTR_STEP_NONE && Reply->Status == 0;
+}
+
+//
 // Fields at the beginning of diff volume 512 byte VBR
 //
 

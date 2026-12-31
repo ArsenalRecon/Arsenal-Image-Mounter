@@ -14,6 +14,13 @@
 
 #include "phdskmnt.h"
 
+#ifdef IMSCSI_OVERLAY_REGISTRATION
+#include <initguid.h>
+#include <devpkey.h>
+#include "overlaybinding.inl"
+#include "confirmedstop.inl"
+#endif
+
 #pragma warning(disable : 4204)
 #pragma warning(disable : 4221)
 
@@ -275,6 +282,10 @@ __in PUNICODE_STRING pRegistryPath
 
 #ifdef USE_STORPORT
     hwInitData.HwFreeAdapterResources = MpHwFreeAdapterResources; // Required for virtual StorPort.
+#ifdef IMSCSI_OVERLAY_REGISTRATION
+    hwInitData.HwProcessServiceRequest = ImScsiProcessStop;
+    hwInitData.HwCompleteServiceIrp = ImScsiCloseService;
+#endif
 #endif
 
     hwInitData.AutoRequestSense = TRUE;
@@ -328,6 +339,10 @@ ImScsiDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
     if (io_stack->MajorFunction == IRP_MJ_DEVICE_CONTROL)
     {
+#ifdef IMSCSI_OVERLAY_REGISTRATION
+        if (io_stack->Parameters.DeviceIoControl.IoControlCode == IOCTL_IMSCSI_BIND_OVERLAY)
+            return ImScsiBindingControl(DeviceObject, Irp, io_stack);
+#endif
         PSRB_IMSCSI_CREATE_DATA create_data =
             (PSRB_IMSCSI_CREATE_DATA)Irp->AssociatedIrp.SystemBuffer;
 
@@ -480,6 +495,10 @@ __out      PBOOLEAN                        pBAgain
 
     KeInitializeSpinLock(&pHBAExt->LUListLock);
     InitializeListHead(&pHBAExt->LUList);
+#ifdef IMSCSI_OVERLAY_REGISTRATION
+    ExInitializeRundownProtection(&pHBAExt->BindingRundown);
+    pHBAExt->BindingClosed = FALSE;
+#endif
 
     pHBAExt->HostTargetId = (UCHAR)pMPDrvInfoGlobal->MPRegInfo.InitiatorID;
 
@@ -922,6 +941,10 @@ __in PVOID                      pParameters
     }
 
     case ScsiStopAdapter:
+#ifdef IMSCSI_OVERLAY_REGISTRATION
+        // DIRQL. Do not wait, take LUListLock or revive pre-stop IDs on restart.
+        InterlockedExchange(&pHBAExt->BindingClosed, TRUE);
+#endif
         KdPrint2((__FUNCTION__ ": ScsiStopAdapter\n"));
 
         break;
@@ -1020,6 +1043,11 @@ MpHwFreeAdapterResources(__in PVOID DeviceExtension)
     pHW_HBA_EXT         pHBAExt = (pHW_HBA_EXT)DeviceExtension;
 
     KdPrint2((__FUNCTION__ ": pHBAExt = 0x%p\n", pHBAExt));
+
+#ifdef IMSCSI_OVERLAY_REGISTRATION
+    InterlockedExchange(&pHBAExt->BindingClosed, TRUE);
+    ExWaitForRundownProtectionRelease(&pHBAExt->BindingRundown);
+#endif
 
     // Free memory allocated for disk
     ImScsiStopAdapter(pHBAExt, &lowest_assumed_irql);

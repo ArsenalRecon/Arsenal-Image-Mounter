@@ -14,6 +14,12 @@
 #include "aimwrfltr.h"
 
 #include <scsi.h>
+#include "preparation.inl"
+#include "admission.inl"
+#include "confirmedremove.inl"
+#ifdef AIMWRFLTR_OVERLAY_REGISTRATION
+#include "ownercontrol.inl"
+#endif
 
 NTSTATUS
 AIMWrFltrDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
@@ -26,6 +32,31 @@ AIMWrFltrDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     }
 
     PIO_STACK_LOCATION io_stack = IoGetCurrentIrpStackLocation(Irp);
+
+#ifdef AIMWRFLTR_OVERLAY_REGISTRATION
+    // Discovery stays on the disk. Older clients must never reserve a
+    // preparation with an owner whose cleanup we cannot observe.
+    if (device_extension->OwnerControl)
+    {
+        const auto& io = io_stack->Parameters.DeviceIoControl;
+        if (io.IoControlCode == IOCTL_AIMWRFLTR_CONFIRMED_REMOVE ||
+            io.IoControlCode == IOCTL_AIMWRFLTR_BIND_OWNER)
+            return AIMWrFltrCompleteOwner(Irp, STATUS_INVALID_DEVICE_REQUEST);
+        if (io.IoControlCode == IOCTL_AIMWRFLTR_PREPARATION &&
+            io.InputBufferLength == sizeof(AIMWRFLTR_PREPARATION) &&
+            Irp->AssociatedIrp.SystemBuffer &&
+            ((PAIMWRFLTR_PREPARATION)Irp->AssociatedIrp.SystemBuffer)->Operation != AIMWRFLTR_QUERY)
+            return AIMWrFltrCompleteOwner(Irp, STATUS_ACCESS_DENIED);
+    }
+#endif
+    if (io_stack->Parameters.DeviceIoControl.IoControlCode == IOCTL_AIMWRFLTR_PREPARATION)
+    {
+        return AIMWrFltrDispatchPreparation(device_extension, Irp);
+    }
+    if (io_stack->Parameters.DeviceIoControl.IoControlCode == IOCTL_AIMWRFLTR_CONFIRMED_REMOVE)
+    {
+        return AIMWrFltrDispatchConfirmedRemove(device_extension, Irp);
+    }
 
     if (device_extension->Statistics.IsProtected &&
         !device_extension->Statistics.Initialized)
@@ -249,7 +280,7 @@ AIMWrFltrDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             DeviceObject,
             Irp,
             &device_extension->RemoveLock,
-            NULL);
+            NULL, device_extension);
 
         if (!NT_SUCCESS(status))
         {
@@ -438,7 +469,7 @@ AIMWrFltrDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             DeviceObject,
             Irp,
             &device_extension->RemoveLock,
-            NULL);
+            NULL, device_extension);
 
         if (!NT_SUCCESS(status))
         {
@@ -475,29 +506,26 @@ AIMWrFltrDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             return status;
         }
 
-        FILE_DISPOSITION_INFORMATION file_dispose = { TRUE };
-
-        status = ZwSetInformationFile(device_extension->DiffDeviceHandle,
-            &Irp->IoStatus, &file_dispose, sizeof(file_dispose),
-            FileDispositionInformation);
-
-        if (!NT_SUCCESS(status))
+        status = IoAcquireRemoveLock(&device_extension->RemoveLock, Irp);
+        bool acquired = NT_SUCCESS(status);
+        if (acquired)
         {
-            DbgPrint(__FUNCTION__ ": IOCTL_AIMWRFLTR_DELETE_ON_CLOSE: Error setting disposition flag for diff device: 0x%X\n",
-                status);
-
-            IoCompleteRequest(Irp, IO_NO_INCREMENT);
-            return status;
+            status = AIMWrFltrBeginDirectMutation(device_extension);
+            if (NT_SUCCESS(status))
+            {
+                FILE_DISPOSITION_INFORMATION file_dispose = { TRUE };
+                status = ZwSetInformationFile(device_extension->DiffDeviceHandle,
+                    &Irp->IoStatus, &file_dispose, sizeof(file_dispose),
+                    FileDispositionInformation);
+                AIMWrFltrEndDirectMutation(device_extension, NT_SUCCESS(status));
+            }
         }
-
-        device_extension->Statistics.IgnoreFlushBuffers = TRUE;
-
-        KdPrint((__FUNCTION__ ": IOCTL_AIMWRFLTR_DELETE_ON_CLOSE: Disposition flag set for diff device.\n"));
-
-        status = STATUS_SUCCESS;
-
         Irp->IoStatus.Status = status;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        if (acquired)
+        {
+            IoReleaseRemoveLock(&device_extension->RemoveLock, Irp);
+        }
         return status;
     }
 
@@ -566,6 +594,16 @@ AIMWrFltrDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
         if (attrs->Action == DeviceDsmAction_Trim)
         {
+            // Check even the no-op path for an unallocated range. A real
+            // trim must pass the gate again when it enters the FIFO.
+            status = AIMWrFltrMutationStatus(device_extension);
+            if (!NT_SUCCESS(status))
+            {
+                Irp->IoStatus.Status = status;
+                IoCompleteRequest(Irp, IO_NO_INCREMENT);
+                return status;
+            }
+
             if (!device_extension->TrimNotSupported)
             {
                 status = STATUS_INVALID_DEVICE_REQUEST;
@@ -641,59 +679,13 @@ AIMWrFltrDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
                 return status;
             }
 
-            PCACHED_IRP cached_irp = CACHED_IRP::CreateFromWriteIrp(DeviceObject, Irp);
-
-            if (cached_irp == NULL)
-            {
-                status = STATUS_INSUFFICIENT_RESOURCES;
-
-                Irp->IoStatus.Status = status;
-                IoCompleteRequest(Irp, IO_NO_INCREMENT);
-
-                return status;
-            }
-
-            //
-            // Acquire the remove lock so that device will not be removed
-            // while processing this irp.
-            //
-            status = IoAcquireRemoveLock(&device_extension->RemoveLock, cached_irp);
-
-            if (!NT_SUCCESS(status))
-            {
-                DbgPrint(
-                    __FUNCTION__ ": Remove lock failed for trim: 0x%X\n",
-                    status);
-
-                Irp->IoStatus.Status = status;
-                IoCompleteRequest(Irp, IO_NO_INCREMENT);
-
-#if DBG
-                if (!KD_REFRESH_DEBUGGER_NOT_PRESENT)
-                    DbgBreakPoint();
-#endif
-
-                return status;
-            }
-
-            Irp->IoStatus.Status = STATUS_SUCCESS;
+            // Publish before acknowledging the trim. Until it is on the
+            // queue, a racing prepare can still refuse it.
+            status = AIMWrFltrQueueMutation(device_extension,
+                CACHED_IRP::CreateFromWriteIrp(DeviceObject, Irp));
+            Irp->IoStatus.Status = status;
             IoCompleteRequest(Irp, IO_NO_INCREMENT);
-
-            KLOCK_QUEUE_HANDLE lock_handle;
-
-            KIRQL lowest_assumed_irql = PASSIVE_LEVEL;
-
-            AIMWrFltrAcquireLock(&device_extension->ListLock, &lock_handle,
-                lowest_assumed_irql);
-
-            InsertTailList(&device_extension->ListHead,
-                &cached_irp->ListEntry);
-
-            AIMWrFltrReleaseLock(&lock_handle, &lowest_assumed_irql);
-
-            KeSetEvent(&device_extension->ListEvent, 0, FALSE);
-
-            return STATUS_SUCCESS;
+            return status;
         }
 
         return AIMWrFltrSendToNextDriver(DeviceObject, Irp);
@@ -702,7 +694,8 @@ AIMWrFltrDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
     case IOCTL_DISK_IS_WRITABLE:
     {
-        if (device_extension->Statistics.DelayWriteFailed)
+        if (device_extension->Statistics.DelayWriteFailed ||
+            (device_extension->Statistics.IsProtected && !NT_SUCCESS(AIMWrFltrMutationStatus(device_extension))))
         {
             status = STATUS_MEDIA_WRITE_PROTECTED;
 

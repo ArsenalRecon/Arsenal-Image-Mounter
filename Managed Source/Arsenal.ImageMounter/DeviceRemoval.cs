@@ -79,6 +79,7 @@ public sealed class DeviceRemovalTarget
 
     internal AdapterAssignments.Assignment Assignment { get; }
     internal RemovalDisk Disk { get; }
+    internal bool RequiresOverlayConfirmation { get; init; }
 
     internal void BeginAttempt(AdapterAssignments adapter)
     {
@@ -172,6 +173,7 @@ internal readonly record struct RemovalPath(uint Child, string NtPath);
 internal abstract class DeviceRemoval
 {
     protected abstract AdapterAssignments Assignments { get; }
+    protected virtual IOverlayRemovalTransport? OverlayTransport => null;
     protected abstract DeviceProperties? Query(uint number);
     protected abstract RemovalDisk Inspect(uint number, out RemovalPath path);
     protected abstract IReadOnlyDictionary<string, DiskExtent[]> Snapshot(RemovalDisk disk);
@@ -415,7 +417,7 @@ internal abstract class DeviceRemoval
                         + $"volume {name}, {message}.");
 
                 DeviceRemovalPreparationException Failure(DeviceRemovalRetryReason reason, Exception error)
-                    => new(reason, name, error, new(assignment, disk, names));
+                    => new(reason, name, error, new(assignment, disk, names) { RequiresOverlayConfirmation = OverlayTransport is not null });
 
                 try
                 {
@@ -518,25 +520,52 @@ internal abstract class DeviceRemoval
         }
     }
 
-    internal void RemoveDeviceSafe(uint number)
+    private static OverlayPersistenceException MissingTarget(uint number)
+        => new OverlayPersistenceException($"Cannot confirm removal of missing or replaced device {number:X6}.")
+            .ForAttempt(number, null);
+
+    private AdapterAssignments.Assignment? CaptureForRemoval(uint number)
     {
-        if (Assignments.Capture(number, Query) is { } assignment)
+        var assignment = Assignments.Capture(number, Query);
+        // Legacy safe removal is idempotent. A missing LUN cannot supply a save or acceptance receipt.
+        return assignment is null && OverlayTransport is not null ? throw MissingTarget(number) : assignment;
+    }
+
+    internal void RemoveDeviceSafe(uint number, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        if (CaptureForRemoval(number) is { } assignment)
         {
-            RemoveAssigned(assignment, safe: true);
+            RemoveAssigned(assignment, safe: true, token);
         }
     }
 
-    internal void RemoveAllDevicesSafe(IEnumerable<uint> numbers)
+    internal void RemoveAllDevicesSafe(IEnumerable<uint> numbers, CancellationToken token = default)
     {
         // Capture every target before the first removal. Prepare one disk at a
         // time so one disk's locks cannot interfere with strict discovery on another.
         var targets = new List<(AdapterAssignments.Assignment Assignment, RemovalDisk Disk)>();
         var failures = new List<Exception>();
+        void CheckCancellation()
+        {
+            if (token.IsCancellationRequested)
+            {
+                if (failures.Count == 0)
+                {
+                    token.ThrowIfCancellationRequested();
+                }
+
+                failures.Add(new OperationCanceledException(token));
+                throw new AggregateException(failures);
+            }
+        }
+
         foreach (var number in numbers.Distinct())
         {
+            CheckCancellation();
             try
             {
-                if (Assignments.Capture(number, Query) is { } assignment)
+                if (CaptureForRemoval(number) is { } assignment)
                 {
                     targets.Add((assignment, Inspect(number, out _)));
                 }
@@ -549,13 +578,23 @@ internal abstract class DeviceRemoval
 
         foreach (var target in targets)
         {
+            CheckCancellation();
             try
             {
-                RemoveSafely(target.Assignment, target.Disk);
+                RemoveSafely(target.Assignment, target.Disk, token: token);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested && failures.Count == 0)
+            {
+                throw;
             }
             catch (Exception ex)
             {
                 failures.Add(ex);
+                if (token.IsCancellationRequested)
+                {
+                    // Preserve rollback failures and stop before touching any more disks.
+                    break;
+                }
             }
         }
 
@@ -604,7 +643,7 @@ internal abstract class DeviceRemoval
         return DeviceRollbackResult.Removed;
     }
 
-    internal void RemoveAssigned(AdapterAssignments.Assignment assignment, bool safe)
+    internal void RemoveAssigned(AdapterAssignments.Assignment assignment, bool safe, CancellationToken token = default)
     {
         if (!safe)
         {
@@ -612,7 +651,11 @@ internal abstract class DeviceRemoval
         }
         else if (assignment.IsCurrent(Query))
         {
-            RemoveSafely(assignment, Inspect(assignment.Reply.DeviceNumber, out _));
+            RemoveSafely(assignment, Inspect(assignment.Reply.DeviceNumber, out _), token: token);
+        }
+        else if (OverlayTransport is not null && assignment.Reply.Flags.HasFlag(DeviceFlags.WriteOverlay))
+        {
+            throw MissingTarget(assignment.Reply.DeviceNumber);
         }
     }
 
@@ -634,6 +677,11 @@ internal abstract class DeviceRemoval
             throw new ArgumentNullException(nameof(target));
         }
 
+        if (!force && target.RequiresOverlayConfirmation && OverlayTransport is null)
+        {
+            throw new InvalidOperationException("The original safe attempt requires overlay confirmation.");
+        }
+
         target.BeginAttempt(Assignments);
         if (!force)
         {
@@ -649,24 +697,35 @@ internal abstract class DeviceRemoval
         target.Assignment.RemoveVerified(Query, Remove);
     }
 
-    private void RemoveSafely(AdapterAssignments.Assignment assignment, RemovalDisk disk, DeviceRemovalTarget? retry = null)
+    private void RemoveSafely(AdapterAssignments.Assignment assignment, RemovalDisk disk, DeviceRemovalTarget? retry = null,
+                              CancellationToken token = default)
     {
+        token.ThrowIfCancellationRequested();
+        RemovalPath path = default;
+        RemovalPath? boundPath = null;
         var number = assignment.Reply.DeviceNumber;
         var ownershipConfirmed = false;
         RemovalPath Verify()
         {
             ownershipConfirmed = false;
-            var path = VerifyDisk(assignment, disk);
+            path = VerifyDisk(assignment, disk);
+            if (boundPath is { } original && path != original)
+            {
+                throw new IOException($"Device path changed after overlay preparation for device {number:X6}.");
+            }
+
             ownershipConfirmed = true;
             return path;
         }
 
         var prepared = AcquireVolumes(assignment, disk, Verify, retry);
         var offlineCount = 0;
+        OverlayRemovalOperation? overlay = null;
         try
         {
             using (prepared)
             {
+                token.ThrowIfCancellationRequested();
                 foreach (var volume in prepared.Locked)
                 {
                     _ = Verify();
@@ -697,6 +756,24 @@ internal abstract class DeviceRemoval
                 }
             }
 
+            // No volume handles or assignment lock across the potentially slow save.
+            // Raw disks also need a receipt, even when there were no volumes to lock.
+            token.ThrowIfCancellationRequested();
+            if (OverlayTransport is { } transport)
+            {
+                overlay = OverlayRemovalOperation.Prepare(transport, assignment, (disk, path));
+                if (overlay.SaveResult == OverlaySaveResult.Prepared)
+                {
+                    boundPath = path;
+                }
+                else if (overlay.SaveResult != OverlaySaveResult.NotRequired)
+                {
+                    throw new OverlayPersistenceException($"Overlay confirmation for device {number:X6} is {overlay.SaveResult}.");
+                }
+            }
+
+            token.ThrowIfCancellationRequested();
+
             // A skipped volume remains online and may have mounted during
             // dismount or offline. It is too late to acquire more locks.
             foreach (var (name, extents) in prepared.Unmounted)
@@ -721,24 +798,63 @@ internal abstract class DeviceRemoval
             }
 
             // Serialize the final generation check and the one remove request.
-            // The driver has no cross-process compare-and-remove.
             _ = Verify();
             ownershipConfirmed = false;
             assignment.RemoveVerified(Query, target =>
             {
                 ownershipConfirmed = true;
-                Remove(target);
+                token.ThrowIfCancellationRequested();
+                if (overlay?.SaveResult == OverlaySaveResult.Prepared)
+                {
+                    overlay.CommitVerified(target);
+                }
+                else
+                {
+                    Remove(target);
+                }
             });
         }
-        catch (Exception failure) when (offlineCount != 0)
+        catch (Exception failure)
         {
+            // Release the reservation before any volume is allowed to accept writes.
+            // A closed handle alone is not proof that an uncertain COMMIT was withdrawn.
+            overlay?.Dispose();
+            if (failure is OverlayPersistenceException persistence)
+            {
+                _ = persistence.ForAttempt(number, overlay);
+                ownershipConfirmed &= !persistence.IdentityChanged;
+            }
+
+            if (overlay?.RemovalResult == OverlayRemovalResult.Accepted)
+            {
+                throw;
+            }
+
             var errors = new List<Exception> { failure };
+            if (overlay?.SaveResult == OverlaySaveResult.Prepared && !overlay.AbortConfirmed)
+            {
+                errors.Add(overlay.AbortError ?? new OverlayPersistenceException("Overlay withdrawal was not confirmed."));
+                ownershipConfirmed = false;
+            }
+            else if (overlay?.RemovalResult == OverlayRemovalResult.Indeterminate)
+            {
+                // Even with no volumes, a lost decision needs fresh evidence of the original disk.
+                try
+                {
+                    _ = Verify();
+                }
+                catch (Exception recovery)
+                {
+                    errors.Add(recovery);
+                }
+            }
+
             for (var i = offlineCount - 1; i >= 0; i--)
             {
                 var volume = prepared.Locked[i];
                 if (!ownershipConfirmed)
                 {
-                    errors.Add(new IOException($"Left volume {volume.Name} offline because device {number:X6} could not be verified."));
+                    errors.Add(new IOException($"Left volume {volume.Name} offline because safe recovery of device {number:X6} could not be verified."));
                     continue;
                 }
 
@@ -768,6 +884,10 @@ internal abstract class DeviceRemoval
             }
 
             throw;
+        }
+        finally
+        {
+            overlay?.Dispose();
         }
     }
 }

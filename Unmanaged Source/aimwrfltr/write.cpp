@@ -109,129 +109,37 @@ AIMWrFltrWrite(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
     }
 
     KIRQL current_irql = PASSIVE_LEVEL;
-    KLOCK_QUEUE_HANDLE lock_handle;
 
     // Detect possible risk of stack overflow. Defer to worker thread if we are
     // called in the completion routine for the same IRP. Also, queue original
     // request directly if queue is becoming too deep.
-    if (device_extension->CompletingIrp == Irp ||
+    bool defer = device_extension->CompletingIrp == Irp ||
         device_extension->DiffDeviceSectorSize > device_extension->TargetDeviceObject->SectorSize ||
         (MaxQueueDepth != 0 && AIMWrFltrIsQueueDeeperThan(device_extension, MaxQueueDepth, TRUE, &current_irql) >= MaxQueueDepth) ||
-        (HighCommitCondition != NULL && KeReadStateEvent(HighCommitCondition)))
+        (HighCommitCondition != NULL && KeReadStateEvent(HighCommitCondition));
+
+    // Keep the extension alive across a cached completion, which can
+    // reenter this routine after the worker has released its queue lock.
+    status = IoAcquireRemoveLock(&device_extension->RemoveLock, Irp);
+    if (!NT_SUCCESS(status))
     {
-        PCACHED_IRP cached_irp = CACHED_IRP::CreateEnqueuedIrp(Irp);
-
-        if (cached_irp == NULL)
-        {
-#if DBG
-            if (!KD_REFRESH_DEBUGGER_NOT_PRESENT)
-                DbgBreakPoint();
-#endif
-
-            Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
-            IoCompleteRequest(Irp, IO_NO_INCREMENT);
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-
-        InterlockedIncrement64(
-            &device_extension->Statistics.DeferredWriteRequests);
-
-        InterlockedExchangeAdd64(&device_extension->Statistics.DeferredWrittenBytes,
-            io_stack->Parameters.Write.Length);
-
-        //
-        // Acquire the remove lock so that device will not be removed while
-        // processing this irp.
-        //
-        status = IoAcquireRemoveLock(&device_extension->RemoveLock, cached_irp);
-
-        if (!NT_SUCCESS(status))
-        {
-            DbgPrint(
-                __FUNCTION__ ": Remove lock failed read type Irp: 0x%X\n",
-                status);
-
-#if DBG
-            if (!KD_REFRESH_DEBUGGER_NOT_PRESENT)
-                DbgBreakPoint();
-#endif
-
-            delete cached_irp;
-
-            Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
-            IoCompleteRequest(Irp, IO_NO_INCREMENT);
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-
-        IoMarkIrpPending(Irp);
-
-        AIMWrFltrAcquireLock(&device_extension->ListLock, &lock_handle,
-            current_irql);
-
-        InsertTailList(&device_extension->ListHead,
-            &cached_irp->ListEntry);
-
-        AIMWrFltrReleaseLock(&lock_handle, &current_irql);
-
-        KeSetEvent(&device_extension->ListEvent, 0, FALSE);
-
-        return STATUS_PENDING;
+        Irp->IoStatus.Status = status;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return status;
     }
-    else
+
+    PCACHED_IRP item = defer ? CACHED_IRP::CreateEnqueuedIrp(Irp) :
+        CACHED_IRP::CreateFromWriteIrp(DeviceObject, Irp);
+    if (item != NULL)
     {
-        PCACHED_IRP cached_irp = CACHED_IRP::CreateFromWriteIrp(device_extension->DeviceObject, Irp);
-
-        if (cached_irp == NULL)
-        {
-#if DBG
-            if (!KD_REFRESH_DEBUGGER_NOT_PRESENT)
-                DbgBreakPoint();
-#endif
-
-            Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
-            IoCompleteRequest(Irp, IO_NO_INCREMENT);
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-
-        InterlockedIncrement64(
-            &device_extension->Statistics.DeferredWriteRequests);
-
+        InterlockedIncrement64(&device_extension->Statistics.DeferredWriteRequests);
         InterlockedExchangeAdd64(&device_extension->Statistics.DeferredWrittenBytes,
             io_stack->Parameters.Write.Length);
+    }
 
-        //
-        // Acquire the remove lock so that device will not be removed while
-        // processing this irp.
-        //
-        status = IoAcquireRemoveLock(&device_extension->RemoveLock, cached_irp);
-
-        if (!NT_SUCCESS(status))
-        {
-            DbgPrint(
-                __FUNCTION__ ": Remove lock failed write type Irp: 0x%X\n",
-                status);
-
-            Irp->IoStatus.Status = status;
-            IoCompleteRequest(Irp, IO_NO_INCREMENT);
-
-#if DBG
-            if (!KD_REFRESH_DEBUGGER_NOT_PRESENT)
-                DbgBreakPoint();
-#endif
-
-            return status;
-        }
-
-        AIMWrFltrAcquireLock(&device_extension->ListLock, &lock_handle,
-            current_irql);
-
-        InsertTailList(&device_extension->ListHead,
-            &cached_irp->ListEntry);
-
-        AIMWrFltrReleaseLock(&lock_handle, &current_irql);
-
-        KeSetEvent(&device_extension->ListEvent, 0, FALSE);
-
+    status = AIMWrFltrQueueMutation(device_extension, item);
+    if (status == STATUS_SUCCESS)
+    {
         Irp->IoStatus.Information = io_stack->Parameters.Write.Length;
         Irp->IoStatus.Status = STATUS_SUCCESS;
         device_extension->CompletingIrp = Irp;
@@ -240,9 +148,14 @@ AIMWrFltrWrite(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
         {
             device_extension->CompletingIrp = NULL;
         }
-
-        return STATUS_SUCCESS;
     }
+    else if (status != STATUS_PENDING)
+    {
+        Irp->IoStatus.Status = status;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    }
+    IoReleaseRemoveLock(&device_extension->RemoveLock, Irp);
+    return status;
 }
 
 NTSTATUS
@@ -401,6 +314,10 @@ PUCHAR BlockBuffer)
         if (block_address == DIFF_BLOCK_UNALLOCATED)
         {
             block_address = ++DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.LastAllocatedBlock;
+            // Save the header and table as a pair even if the payload
+            // fails. Once the high-water mark advances, reopen requires
+            // an actual table, including an empty overlay's zero slots.
+            DeviceExtension->DiffMetadataDirty = true;
 
             // If not writing a complete block, we need to fill up by reading
             // some data from target volume

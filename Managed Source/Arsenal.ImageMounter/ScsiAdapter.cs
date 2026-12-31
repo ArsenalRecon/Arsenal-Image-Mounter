@@ -49,6 +49,14 @@ public class ScsiAdapter : DeviceObject
 
     public uint DeviceInstance { get; }
 
+    /// <summary>
+    /// Require driver-confirmed persistence and removal for retained overlays during safe removal,
+    /// including retries, service-owned disks and mount rollback. Defaults to legacy cleanup for
+    /// compatibility with existing stacks. When enabled, unsupported or unavailable confirmation
+    /// stops the attempt. Direct <see cref="RemoveDevice"/> calls and explicit force are unaffected.
+    /// </summary>
+    public bool RequireOverlayConfirmation { get; init; }
+
     private static SafeFileHandle? OpenAdapterHandle(string ntdevice, uint devInst)
     {
         SafeFileHandle handle;
@@ -668,16 +676,28 @@ public class ScsiAdapter : DeviceObject
     /// in this parameter causes all present virtual disks to be removed from this adapter.</param>
     /// <exception cref="DeviceRemovalPreparationException">A single disk could not be locked or its
     /// drive name became unavailable during preparation. The caller retains responsibility for the disk.</exception>
-    public void RemoveDeviceSafe(uint DeviceNumber)
-    {
-        if (DeviceNumber == AutoDeviceNumber)
-        {
-            RemoveAllDevicesSafe();
+    /// <exception cref="OverlayPersistenceException">A required overlay save or removal could not be confirmed.</exception>
+    public void RemoveDeviceSafe(uint DeviceNumber) => RemoveDeviceSafe(DeviceNumber, default);
 
+    /// <summary>
+    /// Request safe removal with cooperative cancellation. An in-flight save or remove is synchronous.
+    /// Cancellation observed before submitting removal triggers rollback. Acceptance is final.
+    /// </summary>
+    /// <param name="deviceNumber">A single virtual disk or <see cref="AutoDeviceNumber"/> for all disks.</param>
+    /// <param name="cancellationToken">Requests cancellation between removal stages.</param>
+    /// <exception cref="OverlayPersistenceException">A required overlay save or removal could not be confirmed.</exception>
+    /// <exception cref="AggregateException">Multiple failures, rollback failures or failures during Remove All.</exception>
+    public void RemoveDeviceSafe(uint deviceNumber, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var removal = new Removal(this);
+        if (deviceNumber == AutoDeviceNumber)
+        {
+            removal.RemoveAllDevicesSafe(GetDeviceList(), cancellationToken);
             return;
         }
 
-        new Removal(this).RemoveDeviceSafe(DeviceNumber);
+        removal.RemoveDeviceSafe(deviceNumber, cancellationToken);
     }
 
     /// <summary>
@@ -715,8 +735,58 @@ public class ScsiAdapter : DeviceObject
     internal void RemoveAssigned(AdapterAssignments.Assignment assignment, bool safe)
         => new Removal(this).RemoveAssigned(assignment, safe);
 
-    private sealed class Removal(ScsiAdapter adapter) : DeviceRemoval
+    /// <summary>
+    /// Negotiate a single low-level removal attempt for a quiescent disk. The caller must
+    /// already have dismounted and taken its volumes offline and must keep this adapter open.
+    /// Check SaveResult before choosing removal and dispose the attempt on every path.
+    /// </summary>
+    /// <param name="deviceNumber">One existing virtual device on this adapter.</param>
+    /// <exception cref="OverlayPersistenceException">Eligibility, negotiation or saving failed.</exception>
+    public OverlayRemovalOperation PrepareOverlayRemoval(uint deviceNumber)
+        => new Removal(this).PrepareOverlayRemoval(deviceNumber);
+
+    private sealed class Removal(ScsiAdapter adapter) : DeviceRemoval, IOverlayRemovalTransport
     {
+        internal OverlayRemovalOperation PrepareOverlayRemoval(uint number)
+            => OverlayRemovalOperation.Prepare(this, Assignments, number);
+
+        protected override IOverlayRemovalTransport? OverlayTransport => adapter.RequireOverlayConfirmation ? this : null;
+
+        SafeFileHandle IOverlayRemovalTransport.Adapter => adapter.SafeFileHandle;
+
+        DeviceProperties? IOverlayRemovalTransport.Query(uint number) => Query(number);
+
+        void IOverlayRemovalTransport.RemoveLegacy(uint number) => Remove(number);
+
+        OverlayDisk IOverlayRemovalTransport.OpenDisk(uint number, FileAccess access)
+        {
+            var disk = OpenRemovalDisk(number, out var path, access);
+            try
+            {
+                return new(disk, disk.SafeFileHandle, Identify(disk, number), path);
+            }
+            catch
+            {
+                disk.Dispose();
+                throw;
+            }
+        }
+
+        SafeFileHandle IOverlayRemovalTransport.OpenOwner(string path)
+            => NativeFileIO.OpenFileHandle(path, FileAccess.ReadWrite, FileShare.ReadWrite, FileMode.Open, Overlapped: false);
+
+        unsafe int IOverlayRemovalTransport.Control(SafeFileHandle handle, uint code, Span<byte> buffer, out uint bytes)
+        {
+            fixed (byte* pointer = buffer)
+            {
+                var size = (uint)buffer.Length;
+                var output = (nint)pointer;
+                var input = code == OverlayProtocol.Statistics ? 0 : output;
+                return NativeFileIO.DeviceIoControl(handle, code, input, input == 0 ? 0U : size, output, size, out bytes, 0)
+                    ? 0 : Marshal.GetLastWin32Error();
+            }
+        }
+
         protected override DeviceProperties? Query(uint number) => adapter.QueryAssignment(number);
 
         protected override void Remove(uint number) => adapter.RemoveDevice(number);
@@ -738,12 +808,12 @@ public class ScsiAdapter : DeviceObject
 
         // Use the strict child lookup for both opens. The general OpenDevice path
         // can turn a failed sibling query into "no drive found" for this disk.
-        private DiskDevice OpenRemovalDisk(uint number, out RemovalPath path)
+        private DiskDevice OpenRemovalDisk(uint number, out RemovalPath path, FileAccess access = 0)
         {
             path = ResolveDevicePath(number, NativeFileIO.EnumerateChildDevices(adapter.DeviceInstance, throwOnError: true),
                                      NativeFileIO.QueryRemovalDevice);
             var name = NativeFileIO.GetPhysicalDriveNameForNtDevice(path.NtPath);
-            return new($@"\\?\{name}", 0);
+            return new($@"\\?\{name}", access);
         }
 
         protected override RemovalDisk Inspect(uint number, out RemovalPath path)
