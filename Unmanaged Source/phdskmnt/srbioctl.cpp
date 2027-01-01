@@ -687,6 +687,10 @@ ImScsiExtendDevice(
         return;
     }
 
+    // The worker can complete the SRB before control returns here. The port
+    // owns the request buffer from then on, so save the path for notification.
+    const UCHAR path_id = extend_device_data->DeviceNumber.PathId;
+
     KEVENT wait_event;
     BOOLEAN wait_result = KeGetCurrentIrql() < DISPATCH_LEVEL;
 
@@ -707,7 +711,7 @@ ImScsiExtendDevice(
         KeWaitForSingleObject(&wait_event, KWAIT_REASON::Executive, MODE::KernelMode, FALSE, NULL);
     }
 
-    StoragePortNotification(BusChangeDetected, pHBAExt, extend_device_data->DeviceNumber.PathId);
+    StoragePortNotification(BusChangeDetected, pHBAExt, path_id);
 
     return;
 }

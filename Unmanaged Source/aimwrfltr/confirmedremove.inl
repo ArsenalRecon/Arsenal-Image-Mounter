@@ -6,12 +6,13 @@ AIMWrFltrReferenceRemoveAdapter(PIRP Irp, PFILE_OBJECT* Adapter)
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
     PAIMWRFLTR_CONFIRMED_REMOVE request =
         (PAIMWRFLTR_CONFIRMED_REMOVE)Irp->AssociatedIrp.SystemBuffer;
-    const auto& control = stack->Parameters.DeviceIoControl;
-    if (control.InputBufferLength < sizeof(*request) || control.OutputBufferLength < sizeof(*request))
+    ULONG input_length = stack->Parameters.DeviceIoControl.InputBufferLength;
+    ULONG output_length = stack->Parameters.DeviceIoControl.OutputBufferLength;
+    if (input_length < sizeof(*request) || output_length < sizeof(*request))
     {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    if (control.InputBufferLength != sizeof(*request) || control.OutputBufferLength != sizeof(*request) ||
+    if (input_length != sizeof(*request) || output_length != sizeof(*request) ||
         !request || request->Size != sizeof(*request))
     {
         return STATUS_INVALID_PARAMETER;
