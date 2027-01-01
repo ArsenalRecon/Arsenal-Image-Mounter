@@ -16,6 +16,7 @@ The managed and native APIs control virtual disk creation, configuration and rem
 | [phdskmnt](Unmanaged%20Source/phdskmnt) | Virtual SCSI miniport and device I/O handling. |
 | [aimapi](Unmanaged%20Source/aimapi), [aim_ll](Unmanaged%20Source/aim_ll) | Native control API and command-line client. |
 | [aimwrfltr](Unmanaged%20Source/aimwrfltr) | Auxiliary write-filter driver. |
+| [VhdAccess](Unmanaged%20Source/VhdAccess) | Native classic VHD image access, parent chains and private RAM composition. |
 | [awealloc](Unmanaged%20Source/awealloc) | Auxiliary physical-memory backing driver. |
 | [deviodrv](Unmanaged%20Source/deviodrv), [deviosvc](Unmanaged%20Source/deviosvc) | Auxiliary proxy I/O components. |
 | [Arsenal.ImageMounter](Managed%20Source/Arsenal.ImageMounter) | Managed API, image and provider integration. |
@@ -33,7 +34,7 @@ See [Directory_structure.md](Directory_structure.md) for additional historical/d
 
 A virtual disk is not an emulated file system. For ordinary disk mounts, Windows owns partition discovery, volume recognition, native file-system access checks, drive-letter and mount-point assignment, BitLocker and native VSS behavior. AIM must provide the appropriate disk semantics and may manage or interact with these facilities, but does not replace their implementation. Commercial alternative file-system and shadow-copy access features can follow a different path; do not generalize those features to ordinary disk mounts or the public API.
 
-The public repository contains the open-source components, including the managed CLI implementation in [ArsenalImageMounterService](Managed%20Source/ArsenalImageMounterService) and the native CLI. The complete commercial GUI and certain Professional Mode components (including aim_pro) are not all available as source here. Example GUI applications in the source tree are not the complete commercial application. Distribution artifacts may include components maintained separately. In particular, VhdAccess has its own implementation history; consult the applicable release and, for the rewrite, [LTRData/VhdAccess-Rewrite](https://github.com/LTRData/VhdAccess-Rewrite) where available rather than assuming legacy source or behavior describes the installed driver.
+The public repository contains the open-source components, including the managed CLI implementation in [ArsenalImageMounterService](Managed%20Source/ArsenalImageMounterService) and the native CLI. The complete commercial GUI and certain Professional Mode components (including aim_pro) are not all available as source here. Example GUI applications in the source tree are not the complete commercial application. Distribution artifacts may include components maintained separately. The [VhdAccess project](Unmanaged%20Source/VhdAccess/README.md) contains the independent rewrite. Check the service binary and the package for each architecture before applying its behavior to an installed system.
 
 ## I/O routes and mounting semantics
 

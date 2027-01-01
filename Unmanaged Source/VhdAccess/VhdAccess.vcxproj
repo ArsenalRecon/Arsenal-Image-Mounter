@@ -1,0 +1,142 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|ARM64">
+      <Configuration>Release</Configuration>
+      <Platform>ARM64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{FE1C73A4-3C45-409D-8056-3C59D4BD8160}</ProjectGuid>
+    <RootNamespace>VhdAccess</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <!-- Use the standard C++ compile/link targets with an explicit native driver
+       link. No WDM image flag, package generation, deployment or signing. -->
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <PlatformToolset>v143</PlatformToolset>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <WholeProgramOptimization>false</WholeProgramOptimization>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <PlatformToolset>v143</PlatformToolset>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <WholeProgramOptimization>false</WholeProgramOptimization>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="ExtensionSettings" />
+  <ImportGroup Label="Shared" />
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <Import Project="VhdAccess.props" />
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">
+    <Import Project="VhdAccess.props" />
+  </ImportGroup>
+  <PropertyGroup Label="UserMacros" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'" />
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <Link>
+      <TargetMachine>MachineX64</TargetMachine>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">
+    <Link>
+      <TargetMachine>MachineARM64</TargetMachine>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="src\common\storage.c" />
+    <ClCompile Include="src\common\format.c" />
+    <ClCompile Include="src\common\layout.c" />
+    <ClCompile Include="src\common\metadata_io.c" />
+    <ClCompile Include="src\common\fixed.c" />
+    <ClCompile Include="src\common\fixed_writer.c" />
+    <ClCompile Include="src\common\dynamic.c" />
+    <ClCompile Include="src\common\parent_view.c" />
+    <ClCompile Include="src\common\sparse_overlay.c" />
+    <ClCompile Include="src\common\chain.c" />
+    <ClCompile Include="src\common\sparse_writer.c" />
+    <ClCompile Include="src\kernel\readonly_image.c" />
+    <ClCompile Include="src\kernel\readonly_chain.c" />
+    <ClCompile Include="src\kernel\fixed_image.c" />
+    <ClCompile Include="src\kernel\dynamic_image.c" />
+    <ClCompile Include="src\kernel\differencing_image.c" />
+    <ClCompile Include="src\kernel\zero_control.c" />
+    <ClCompile Include="src\kernel\tail_maintenance.c" />
+    <ClCompile Include="src\kernel\storage_kernel.c" />
+    <ClCompile Include="src\kernel\chain_kernel.c" />
+    <ClCompile Include="src\kernel\writable_kernel.c" />
+    <ClCompile Include="src\kernel\ram_budget.c" />
+    <ClCompile Include="src\kernel\awealloc_kernel.c" />
+    <ClCompile Include="src\kernel\driver.c" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="BuildProfile.h" />
+    <ClInclude Include="include\vhd\chain.h" />
+    <ClInclude Include="include\vhd\compaction.h" />
+    <ClInclude Include="include\vhd\differencing.h" />
+    <ClInclude Include="include\vhd\dynamic.h" />
+    <ClInclude Include="include\vhd\fixed_writer.h" />
+    <ClInclude Include="include\vhd\host.h" />
+    <ClInclude Include="include\vhd\sparse_writer.h" />
+    <ClInclude Include="include\vhd\status.h" />
+    <ClInclude Include="include\vhd\storage.h" />
+    <ClInclude Include="include\vhd\vhd.h" />
+    <ClInclude Include="src\common\block_zero_impl.h" />
+    <ClInclude Include="src\common\chain_read_detail.h" />
+    <ClInclude Include="src\common\compaction_impl.h" />
+    <ClInclude Include="src\common\fixed_admission.h" />
+    <ClInclude Include="src\common\format.h" />
+    <ClInclude Include="src\common\layout.h" />
+    <ClInclude Include="src\common\metadata_io.h" />
+    <ClInclude Include="src\common\parent_path.h" />
+    <ClInclude Include="src\common\parent_view.h" />
+    <ClInclude Include="src\common\sparse_overlay.h" />
+    <ClInclude Include="src\common\sparse_writer_block_zero.h" />
+    <ClInclude Include="src\common\zero_retirement_impl.h" />
+    <ClInclude Include="src\common\zero_write_impl.h" />
+    <ClInclude Include="src\kernel\awealloc_kernel.h" />
+    <ClInclude Include="src\kernel\chain_kernel.h" />
+    <ClInclude Include="src\kernel\differencing_image.h" />
+    <ClInclude Include="src\kernel\dynamic_image.h" />
+    <ClInclude Include="src\kernel\file_allocation_config.h" />
+    <ClInclude Include="src\kernel\fixed_image.h" />
+    <ClInclude Include="src\kernel\image_limits.h" />
+    <ClInclude Include="src\kernel\ram_budget.h" />
+    <ClInclude Include="src\kernel\ram_diagnostics.h" />
+    <ClInclude Include="src\kernel\readonly_chain.h" />
+    <ClInclude Include="src\kernel\readonly_image.h" />
+    <ClInclude Include="src\kernel\storage_kernel.h" />
+    <ClInclude Include="src\kernel\tail_maintenance.h" />
+    <ClInclude Include="src\kernel\tail_qualification_protocol.h" />
+    <ClInclude Include="src\kernel\tail_qualification.h" />
+    <ClInclude Include="src\kernel\writable_kernel.h" />
+    <ClInclude Include="src\kernel\zero_control.h" />
+    <ClInclude Include="src\kernel\vhdaccess_version.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="src\kernel\vhdaccess.rc" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets" />
+  <Target Name="CheckVhdAccessProfile" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(Configuration)'!='Release' Or ('$(Platform)'!='x64' And '$(Platform)'!='ARM64')"
+           Text="VhdAccess supports Release for x64 and ARM64 only." />
+    <ItemGroup>
+      <VhdBuildInput Include="$(KitHeaders)km\ntifs.h;$(KitHeaders)km\wdmsec.h;$(KitHeaders)km\crt;$(VCToolsInstallDir)include" />
+      <VhdBuildInput Include="$(KitHeaders)um;$(KitHeaders)shared" />
+      <VhdBuildInput Include="$(VhdLibraries)" />
+    </ItemGroup>
+    <Message Importance="High" Text="VhdAccess $(Platform) using MSVC $(VCToolsVersion) and kit $(WindowsTargetPlatformVersion) in $(WindowsSdkDir)" />
+    <Error Condition="!Exists('%(VhdBuildInput.Identity)')"
+           Text="Missing VhdAccess build input '%(VhdBuildInput.Identity)'. Check the v143 tools and matching SDK/WDK for $(WindowsTargetPlatformVersion) and $(Platform)." />
+  </Target>
+</Project>

@@ -47,6 +47,7 @@ deviosvc.exe = 1, arm
 
 [DestinationDirs]
 PhysicalDiskMounterSysFiles = 12
+VhdAccessSysFiles = 12
 SvcFiles = 11
 
 [Manufacturer]
