@@ -51,8 +51,16 @@ public static class DevioServiceFactory
     /// </summary>
     public enum ProviderType
     {
+        /// <summary>
+        /// The file or device itself as a raw disk, without interpreting any image format. This also applies to files
+        /// with an extension of a known image format.
+        /// </summary>
         None,
         LibEwf,
+        /// <summary>
+        /// The contents of a virtual disk image. Some <see cref="VirtualDiskAccess"/> modes use the VhdAccess driver
+        /// for .vhd and .avhd files, see <see cref="GetService(string, VirtualDiskAccess, ProviderType, bool)"/>.
+        /// </summary>
         DiscUtils,
         MultiPartRaw,
         LibAFF4,
@@ -134,6 +142,7 @@ public static class DevioServiceFactory
     /// this could specify a flag for read-only mounting.</param>
     /// <param name="DiskAccess"></param>
     /// <param name="ProviderType">One of known image libraries that can handle specified image file.</param>
+    /// <remarks>Selects provider in the same way as <see cref="GetService(string, VirtualDiskAccess, ProviderType, bool)"/>.</remarks>
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public static DevioServiceBase AutoMount(string Imagefile, ScsiAdapter Adapter, ProviderType ProviderType, DeviceFlags Flags, VirtualDiskAccess DiskAccess)
     {
@@ -162,6 +171,7 @@ public static class DevioServiceFactory
     /// <param name="Flags">Additional flags to pass to ScsiAdapter.CreateDevice(). For example,
     /// this could specify a flag for read-only mounting.</param>
     /// <param name="ProviderType">One of known image libraries that can handle specified image file.</param>
+    /// <remarks>Selects provider in the same way as <see cref="GetService(string, FileAccess, ProviderType)"/>.</remarks>
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public static DevioServiceBase AutoMount(string Imagefile, ScsiAdapter Adapter, ProviderType ProviderType, DeviceFlags Flags)
     {
@@ -569,12 +579,23 @@ public static class DevioServiceFactory
     /// <param name="DiskAccess">Read or read/write access to image file and virtual disk device.</param>
     /// <param name="ProviderType">One of known image libraries that can handle specified image file.</param>
     /// <param name="FakeMBR">Controls whether to emulate a complete disk by building a fake MBR </param>
+    /// <remarks>
+    /// <para><see cref="ProviderType.None"/> always gives the file itself as a raw disk, and <see cref="ProviderType.DiscUtils"/>
+    /// always gives the contents of the image.</para>
+    /// <para>With <see cref="ProviderType.DiscUtils"/>, .vhd and .avhd files use the VhdAccess driver in
+    /// <see cref="VirtualDiskAccess.ReadOnly"/> and <see cref="VirtualDiskAccess.ReadWriteOriginal"/> mode when it is running
+    /// and <paramref name="FakeMBR"/> is false. Otherwise they use the DiscUtils library. An image that the driver cannot open
+    /// is not tried with the library. Use <see cref="GetService(string, FileAccess, ProviderType)"/> to always use the library.</para>
+    /// </remarks>
+    /// <exception cref="NotSupportedException">The VhdAccess driver is not running, and writing to the image with the DiscUtils
+    /// library instead has a risk of a system-wide deadlock, see <see cref="API.IsSingleThreadFileWriteCacheOS"/>.</exception>
+    /// <exception cref="IOException">It cannot be determined whether the VhdAccess driver is running.</exception>
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public static DevioServiceBase GetService(string Imagefile, VirtualDiskAccess DiskAccess, ProviderType ProviderType, bool FakeMBR)
-        => GetService(Imagefile, DiskAccess, ProviderType, FakeMBR, IsVhdAccessLoaded);
+        => GetService(Imagefile, DiskAccess, ProviderType, FakeMBR, IsVhdAccessLoaded, () => API.IsSingleThreadFileWriteCacheOS);
 
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
-    internal static DevioServiceBase GetService(string Imagefile, VirtualDiskAccess DiskAccess, ProviderType ProviderType, bool FakeMBR, Func<bool> vhdAccessLoaded)
+    internal static DevioServiceBase GetService(string Imagefile, VirtualDiskAccess DiskAccess, ProviderType ProviderType, bool FakeMBR, Func<bool> vhdAccessLoaded, Func<bool> writeCacheDeadlockRisk)
     {
         if (ProviderType == ProviderType.None && !FakeMBR)
         {
@@ -582,11 +603,20 @@ public static class DevioServiceFactory
         }
         else if (ProviderType == ProviderType.DiscUtils
             && !FakeMBR
-            && DiskAccess is VirtualDiskAccess.ReadOnly or VirtualDiskAccess.ReadWriteOriginal or VirtualDiskAccess.ReadWriteOverlay
-            && IsClassicVhd(Imagefile)
-            && vhdAccessLoaded())
+            && DiskAccess is VirtualDiskAccess.ReadOnly or VirtualDiskAccess.ReadWriteOriginal
+            && (Imagefile.EndsWith(".vhd", StringComparison.OrdinalIgnoreCase)
+            || Imagefile.EndsWith(".avhd", StringComparison.OrdinalIgnoreCase)))
         {
-            return new DevioNoneService($@"\\?\vhdaccess{NativeFileIO.GetNtPath(Imagefile)}", DiskAccess);
+            if (vhdAccessLoaded())
+            {
+                return new DevioNoneService($@"\\?\vhdaccess{NativeFileIO.GetNtPath(Imagefile)}", DiskAccess);
+            }
+
+            // The caller has not selected the library for writing. It would only be used because the driver is missing.
+            if (DiskAccess == VirtualDiskAccess.ReadWriteOriginal && writeCacheDeadlockRisk())
+            {
+                throw new NotSupportedException($"Cannot open '{Imagefile}' in write-original mode, because the VhdAccess driver is not installed or not running. Without it, a system-wide write-cache deadlock could occur on this version of Windows. Start the driver or open the image in read-only mode.");
+            }
         }
 
         var Provider = GetProvider(Imagefile, DiskAccess, ProviderType)
@@ -612,30 +642,20 @@ public static class DevioServiceFactory
     /// <param name="Imagefile">Image file.</param>
     /// <param name="DiskAccess">Read or read/write access to image file and virtual disk device.</param>
     /// <param name="ProviderType">One of known image libraries that can handle specified image file.</param>
+    /// <remarks>
+    /// This always uses the selected provider and never the VhdAccess driver. <see cref="ProviderType.None"/> gives the file
+    /// itself as a raw disk, and <see cref="ProviderType.DiscUtils"/> gives the contents of the image. Applications that
+    /// allow writing should consider <see cref="API.IsSingleThreadFileWriteCacheOS"/>.
+    /// </remarks>
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public static DevioServiceBase GetService(string Imagefile, FileAccess DiskAccess, ProviderType ProviderType)
-        => GetService(Imagefile, DiskAccess, ProviderType, IsVhdAccessLoaded);
-
-    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
-    internal static DevioServiceBase GetService(string Imagefile, FileAccess DiskAccess, ProviderType ProviderType, Func<bool> vhdAccessLoaded)
     {
         DevioServiceBase Service;
 
         switch (ProviderType)
         {
             case ProviderType.None:
-                if (!IsClassicVhd(Imagefile))
-                {
-                    Service = new DevioNoneService(Imagefile, DiskAccess);
-                }
-                else if (vhdAccessLoaded())
-                {
-                    return new DevioNoneService($@"\\?\vhdaccess{NativeFileIO.GetNtPath(Imagefile)}", DiskAccess);
-                }
-                else
-                {
-                    Service = new DevioDrvService(GetProvider(Imagefile, DiskAccess, ProviderType.DiscUtils), ownsProvider: true);
-                }
+                Service = new DevioNoneService(Imagefile, DiskAccess);
 
                 break;
 
@@ -655,13 +675,15 @@ public static class DevioServiceFactory
 
     /// <summary>
     /// Checks whether the VhdAccess driver is running. Driver setup only includes it for some
-    /// Windows versions and architectures. Without it, VHD images need the user-mode provider.
+    /// Windows versions and architectures. A driver that is installed but stopped counts as missing, and
+    /// is not started here.
     /// </summary>
+    /// <exception cref="IOException">The check failed for another reason than a missing driver.</exception>
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     internal static bool IsVhdAccessLoaded()
     {
         // The driver creates this link when it starts. Looking it up does not open an image.
-        var loaded = NativeFileIO.QueryDosDevice("VhdAccess").Any();
+        var loaded = NativeFileIO.TestDosDevice("VhdAccess");
 
         if (!loaded)
         {
@@ -670,10 +692,6 @@ public static class DevioServiceFactory
 
         return loaded;
     }
-
-    private static bool IsClassicVhd(string imageFile)
-        => imageFile.EndsWith(".vhd", StringComparison.OrdinalIgnoreCase)
-        || imageFile.EndsWith(".avhd", StringComparison.OrdinalIgnoreCase);
 
     public static FileAccess GetDirectFileAccessFlags(VirtualDiskAccess DiskAccess) => ((int)DiskAccess & (int)~FileAccess.ReadWrite) != 0
         ? throw new ArgumentException($"Unsupported VirtualDiskAccess flags For direct file access: {DiskAccess}", nameof(DiskAccess))

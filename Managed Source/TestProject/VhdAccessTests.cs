@@ -7,6 +7,7 @@
 //  proprietary exceptions.
 //  Questions, comments, or requests for clarification: http://ArsenalRecon.com/contact/
 
+using Arsenal.ImageMounter.Devio.Server.GenericProviders;
 using Arsenal.ImageMounter.Devio.Server.Services;
 using DiscUtils.Streams;
 using System;
@@ -17,7 +18,10 @@ using static Arsenal.ImageMounter.Devio.Server.Interaction.DevioServiceFactory;
 
 namespace Arsenal.ImageMounter.Tests;
 
-/// <summary>VHD images where setup does not include the VhdAccess driver.</summary>
+/// <summary>
+/// Provider selection for VHD images with and without the VhdAccess driver. Simulated driver states only show which
+/// route is selected, not that the driver works.
+/// </summary>
 public sealed class VhdAccessTests : IDisposable
 {
     private const long Capacity = 16L << 20;
@@ -29,6 +33,7 @@ public sealed class VhdAccessTests : IDisposable
 
     public void Dispose() => Directory.Delete(directory, recursive: true);
 
+    /// <summary>Creates an image with pattern 1 in sector 1.</summary>
     private string CreateImage(string extension)
     {
         var path = Path.Combine(directory, "image" + extension);
@@ -36,102 +41,241 @@ public sealed class VhdAccessTests : IDisposable
         using DiscUtils.VirtualDisk disk = extension == ".vhdx"
             ? DiscUtils.Vhdx.Disk.InitializeDynamic(stream, Ownership.None, Capacity)
             : DiscUtils.Vhd.Disk.InitializeDynamic(stream, Ownership.None, Capacity);
-        disk.Content.Position = SectorSize;
-        disk.Content.Write(Pattern(1), 0, SectorSize);
+        WriteSector(disk, 1, 1);
         return path;
     }
 
     private static byte[] Pattern(byte value) => [.. Enumerable.Repeat(value, SectorSize)];
 
-    private static byte[] ReadSector(DevioServiceBase service)
+    private static void WriteSector(DiscUtils.VirtualDisk disk, int sector, byte value)
+    {
+        disk.Content.Position = sector * SectorSize;
+        disk.Content.Write(Pattern(value), 0, SectorSize);
+    }
+
+    private static void WriteSector(DevioServiceBase service, int sector, byte value)
+        => Assert.Equal(SectorSize, service.DevioProvider.Write(Pattern(value), 0, SectorSize, sector * SectorSize));
+
+    private static byte[] ReadSector(IDevioProvider provider, long offset)
     {
         var data = new byte[SectorSize];
-        Assert.Equal(SectorSize, service.DevioProvider.Read(data, 0, SectorSize, SectorSize));
+        Assert.Equal(SectorSize, provider.Read(data, 0, SectorSize, offset));
         return data;
     }
 
-    private static bool NotLoaded() => false;
+    private static byte[] ReadSector(DevioServiceBase service, int sector)
+        => ReadSector(service.DevioProvider, sector * SectorSize);
 
-    private static bool Unexpected() => throw new InvalidOperationException("The driver does not apply to this image.");
+    /// <summary>Reopens a closed image, so that this only sees what has been stored.</summary>
+    private static byte[] ReadStored(string path, int sector)
+    {
+        using var disk = new DiscUtils.Vhd.Disk(path, FileAccess.Read);
+        var data = new byte[SectorSize];
+        disk.Content.Position = sector * SectorSize;
+        Assert.Equal(SectorSize, disk.Content.Read(data, 0, SectorSize));
+        return data;
+    }
+
+    private static bool Yes() => true;
+
+    private static bool No() => false;
+
+    private static bool Unexpected() => throw new InvalidOperationException("This does not apply to the image.");
+
+    private static DevioServiceBase GetDiscUtilsService(string path, VirtualDiskAccess access, Func<bool> vhdAccessLoaded)
+        => GetService(path, access, ProviderType.DiscUtils, FakeMBR: false, vhdAccessLoaded, No);
+
+    [Theory]
+    [InlineData(".vhd")]
+    [InlineData(".avhd")]
+    [InlineData(".VHD")]
+    [InlineData(".AvHd")]
+    public void ReadOnlyUsesLibraryWithoutDriver(string extension)
+    {
+        var path = CreateImage(extension);
+        var original = File.ReadAllBytes(path);
+
+        using (var service = GetDiscUtilsService(path, VirtualDiskAccess.ReadOnly, No))
+        {
+            Assert.IsType<DevioDrvService>(service);
+            Assert.Equal(Capacity, service.DevioProvider.Length);
+            Assert.Equal(Pattern(1), ReadSector(service, 1));
+            Assert.False(service.DevioProvider.CanWrite);
+            Assert.ThrowsAny<Exception>(() => service.DevioProvider.Write(Pattern(2), 0, SectorSize, SectorSize));
+        }
+
+        Assert.Equal(original, File.ReadAllBytes(path));
+    }
+
+    [Theory]
+    [InlineData(".vhd")]
+    [InlineData(".avhd")]
+    [InlineData(".VHD")]
+    public void WriteOriginalUsesLibraryWithoutDriver(string extension)
+    {
+        var path = CreateImage(extension);
+
+        using (var service = GetDiscUtilsService(path, VirtualDiskAccess.ReadWriteOriginal, No))
+        {
+            Assert.IsType<DevioDrvService>(service);
+            Assert.Equal(Capacity, service.DevioProvider.Length);
+            WriteSector(service, 2, 2);
+        }
+
+        Assert.Equal(Pattern(1), ReadStored(path, 1));
+        Assert.Equal(Pattern(2), ReadStored(path, 2));
+    }
+
+    /// <summary>The driver has no overlay mode, so its state does not matter.</summary>
+    [Theory]
+    [InlineData(".vhd")]
+    [InlineData(".avhd")]
+    [InlineData(".VHD")]
+    public void WriteOverlayAlwaysUsesLibrary(string extension)
+    {
+        var path = CreateImage(extension);
+        var original = File.ReadAllBytes(path);
+
+        using (var service = GetService(path, VirtualDiskAccess.ReadWriteOverlay, ProviderType.DiscUtils, FakeMBR: false, Unexpected, Unexpected))
+        {
+            Assert.IsType<DevioDrvService>(service);
+            Assert.Equal(Capacity, service.DevioProvider.Length);
+            WriteSector(service, 2, 2);
+        }
+
+        var differencing = Path.Combine(directory, "image_aimdiff" + extension);
+        Assert.Equal(original, File.ReadAllBytes(path));
+        Assert.Equal(Pattern(1), ReadStored(differencing, 1));
+        Assert.Equal(Pattern(2), ReadStored(differencing, 2));
+    }
 
     [Theory]
     [InlineData(".vhd", VirtualDiskAccess.ReadOnly)]
     [InlineData(".vhd", VirtualDiskAccess.ReadWriteOriginal)]
-    [InlineData(".vhd", VirtualDiskAccess.ReadWriteOverlay)]
     [InlineData(".avhd", VirtualDiskAccess.ReadOnly)]
-    [InlineData(".VHD", VirtualDiskAccess.ReadOnly)]
-    public void VhdUsesImageProviderWithoutDriver(string extension, VirtualDiskAccess access)
+    [InlineData(".VHD", VirtualDiskAccess.ReadWriteOriginal)]
+    public void DriverIsSelectedWhenLoaded(string extension, VirtualDiskAccess access)
     {
         var path = CreateImage(extension);
-        var original = File.ReadAllBytes(path);
-        var writable = access != VirtualDiskAccess.ReadOnly;
 
-        using (var service = GetService(path, access, ProviderType.DiscUtils, FakeMBR: false, NotLoaded))
+        using var service = GetService(path, access, ProviderType.DiscUtils, FakeMBR: false, Yes, Unexpected);
+
+        Assert.Equal($@"\\?\vhdaccess\??\{path}", service.ProxyObjectName);
+        Assert.Equal(access == VirtualDiskAccess.ReadOnly, service.ProxyModeFlags.HasFlag(DeviceFlags.ReadOnly));
+        Assert.Equal(access == VirtualDiskAccess.ReadWriteOriginal, Assert.IsType<DevioNoneService>(service).DiskAccess.HasFlag(FileAccess.Write));
+    }
+
+    /// <summary>A bad image, a missing parent or a driver that has stopped since the check must not select the library.</summary>
+    [Theory]
+    [InlineData(VirtualDiskAccess.ReadOnly)]
+    [InlineData(VirtualDiskAccess.ReadWriteOriginal)]
+    public void DriverErrorsDoNotSelectLibrary(VirtualDiskAccess access)
+    {
+        var path = Path.Combine(directory, "invalid.vhd");
+        File.WriteAllText(path, "not an image");
+
+        using var service = GetDiscUtilsService(path, access, Yes);
+
+        Assert.IsType<DevioNoneService>(service);
+    }
+
+    [Theory]
+    [InlineData(VirtualDiskAccess.ReadOnly)]
+    [InlineData(VirtualDiskAccess.ReadWriteOriginal)]
+    public void UnknownDriverStateDoesNotSelectLibrary(VirtualDiskAccess access)
+    {
+        var error = new IOException();
+
+        Assert.Same(error, Assert.Throws<IOException>(() => GetDiscUtilsService(CreateImage(".vhd"), access, () => throw error)));
+    }
+
+    [Fact]
+    public void WriteOriginalIsNotRedirectedWithDeadlockRisk()
+    {
+        var path = CreateImage(".vhd");
+        var original = File.ReadAllBytes(path);
+
+        var ex = Assert.Throws<NotSupportedException>(() => GetService(path, VirtualDiskAccess.ReadWriteOriginal, ProviderType.DiscUtils, FakeMBR: false, No, Yes));
+
+        Assert.Contains("VhdAccess", ex.Message);
+        Assert.Equal(original, File.ReadAllBytes(path));
+
+        using var service = GetService(path, VirtualDiskAccess.ReadOnly, ProviderType.DiscUtils, FakeMBR: false, No, Yes);
+        Assert.Equal(Pattern(1), ReadSector(service, 1));
+    }
+
+    /// <summary>The <see cref="FileAccess"/> overload selects the library explicitly, on all systems.</summary>
+    [Theory]
+    [InlineData(".vhd", FileAccess.Read)]
+    [InlineData(".vhd", FileAccess.ReadWrite)]
+    [InlineData(".avhd", FileAccess.ReadWrite)]
+    [InlineData(".VHD", FileAccess.Read)]
+    public void FileAccessSelectsLibrary(string extension, FileAccess access)
+    {
+        var path = CreateImage(extension);
+
+        using (var service = GetService(path, access, ProviderType.DiscUtils))
         {
             Assert.IsType<DevioDrvService>(service);
             Assert.Equal(Capacity, service.DevioProvider.Length);
-            Assert.Equal(Pattern(1), ReadSector(service));
-            Assert.Equal(writable, service.DevioProvider.CanWrite);
+            Assert.Equal(Pattern(1), ReadSector(service, 1));
+            Assert.Equal(access == FileAccess.ReadWrite, service.DevioProvider.CanWrite);
 
-            if (writable)
+            if (service.DevioProvider.CanWrite)
             {
-                Assert.Equal(SectorSize, service.DevioProvider.Write(Pattern(2), 0, SectorSize, SectorSize));
-                Assert.Equal(Pattern(2), ReadSector(service));
+                WriteSector(service, 2, 2);
             }
         }
 
-        Assert.Equal(access != VirtualDiskAccess.ReadWriteOriginal, original.SequenceEqual(File.ReadAllBytes(path)));
+        Assert.Equal(Pattern((byte)(access == FileAccess.ReadWrite ? 2 : 0)), ReadStored(path, 2));
     }
 
-    /// <summary>The None provider also opens VHD contents. It must never expose the container as a raw disk.</summary>
+    /// <summary>The file is never interpreted, so the driver state does not matter.</summary>
     [Theory]
-    [InlineData(FileAccess.Read)]
-    [InlineData(FileAccess.ReadWrite)]
-    public void DirectVhdUsesImageProviderWithoutDriver(FileAccess access)
+    [InlineData(".vhd", false)]
+    [InlineData(".vhd", true)]
+    [InlineData(".avhd", false)]
+    [InlineData(".AvHd", true)]
+    [InlineData(".vhdx", false)]
+    public void NoneGivesRawContainer(string extension, bool writable)
     {
-        using var service = GetService(CreateImage(".vhd"), access, ProviderType.None, NotLoaded);
+        var path = CreateImage(extension);
+        var container = File.ReadAllBytes(path);
+        var fileAccess = writable ? FileAccess.ReadWrite : FileAccess.Read;
+        var diskAccess = writable ? VirtualDiskAccess.ReadWriteOriginal : VirtualDiskAccess.ReadOnly;
+
+        using var service = GetService(path, diskAccess, ProviderType.None, FakeMBR: false, Unexpected, Unexpected);
+        using var fileService = GetService(path, fileAccess, ProviderType.None);
+
+        foreach (var raw in new[] { service, fileService })
+        {
+            Assert.IsType<DevioNoneService>(raw);
+            Assert.Equal(path, raw.ProxyObjectName);
+            Assert.Equal(container.Length, raw.DevioProvider.Length);
+            Assert.Equal(writable, !raw.ProxyModeFlags.HasFlag(DeviceFlags.ReadOnly));
+        }
+
+        using (var provider = GetProvider(path, diskAccess, ProviderType.None))
+        {
+            Assert.Equal(container.Take(SectorSize), ReadSector(provider, 0));
+        }
+
+        using (var provider = GetProvider(path, fileAccess, ProviderType.None))
+        {
+            Assert.Equal(container.Take(SectorSize), ReadSector(provider, 0));
+        }
+    }
+
+    [Theory]
+    [InlineData(VirtualDiskAccess.ReadOnly)]
+    [InlineData(VirtualDiskAccess.ReadWriteOriginal)]
+    public void OtherFormatsDoNotLookForDriver(VirtualDiskAccess access)
+    {
+        using var service = GetService(CreateImage(".vhdx"), access, ProviderType.DiscUtils, FakeMBR: false, Unexpected, Unexpected);
 
         Assert.IsType<DevioDrvService>(service);
         Assert.Equal(Capacity, service.DevioProvider.Length);
-        Assert.Equal(access == FileAccess.ReadWrite, service.DevioProvider.CanWrite);
-        Assert.Equal(Pattern(1), ReadSector(service));
-    }
-
-    /// <summary>The driver opens the image when the disk is mounted, so this does not need it to be installed.</summary>
-    [Fact]
-    public void VhdUsesDriverWhenLoaded()
-    {
-        var path = CreateImage(".vhd");
-
-        using var service = GetService(path, VirtualDiskAccess.ReadWriteOriginal, ProviderType.DiscUtils, FakeMBR: false, () => true);
-        using var direct = GetService(path, FileAccess.Read, ProviderType.None, () => true);
-
-        Assert.IsType<DevioNoneService>(service);
-        Assert.IsType<DevioNoneService>(direct);
-        Assert.Equal($@"\\?\vhdaccess\??\{path}", service.ProxyObjectName);
-        Assert.Equal($@"\\?\vhdaccess\??\{path}", direct.ProxyObjectName);
-    }
-
-    [Fact]
-    public void OtherRoutesDoNotLookForDriver()
-    {
-        var raw = Path.Combine(directory, "image.raw");
-        File.WriteAllBytes(raw, new byte[1 << 20]);
-
-        using (var service = GetService(CreateImage(".vhdx"), VirtualDiskAccess.ReadOnly, ProviderType.DiscUtils, FakeMBR: false, Unexpected))
-        {
-            Assert.IsType<DevioDrvService>(service);
-        }
-
-        using (var service = GetService(raw, FileAccess.Read, ProviderType.None, Unexpected))
-        {
-            Assert.IsType<DevioNoneService>(service);
-        }
-
-        using (var service = GetService(CreateImage(".vhd"), FileAccess.Read, ProviderType.DiscUtils, Unexpected))
-        {
-            Assert.IsType<DevioDrvService>(service);
-        }
+        Assert.Equal(Pattern(1), ReadSector(service, 1));
     }
 
     [Fact]
