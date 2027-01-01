@@ -116,11 +116,6 @@ public sealed partial class ProviderStorage
     // Observe the actual returned streams, never a second open of the display path.
     internal static VirtualDisk OpenDisk(Func<VirtualDisk> open)
     {
-        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-        {
-            return open();
-        }
-
         var owner = Thread.CurrentThread;
         var streams = new List<Stream>();
         void Observe(object? sender, FileOpenEventArgs args)
@@ -146,6 +141,12 @@ public sealed partial class ProviderStorage
                                  && disk.Layers.Count() == streams.Count;
                 return Combine(fixedChain ? files : files.Append(Unknown));
             });
+        }
+        catch
+        {
+            // DiscUtils does not close files that it has already opened when it cannot open the parent.
+            streams.ForEach(stream => stream.Dispose());
+            throw;
         }
         finally
         {

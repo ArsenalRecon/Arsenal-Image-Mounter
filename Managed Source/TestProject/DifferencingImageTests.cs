@@ -64,10 +64,19 @@ public sealed class DifferencingImageTests : IDisposable
     private void OnCreationError(Action<PathExceptionEventArgs> action)
         => DifferencingDiskCreationError += creationError = (_, e) => action(e);
 
-    /// <summary>Creates an image with pattern 1 in sector 1.</summary>
-    private string CreateImage(string name)
+    /// <summary>Creates an image with a pattern in sector 1.</summary>
+    private string CreateImage(string name, byte value = 1)
     {
         var path = Path.Combine(directory, name);
+
+        if (Path.GetExtension(name) == ".vmdk")
+        {
+            using var vmdk = DiscUtils.Vmdk.Disk.Initialize(path, Capacity, DiscUtils.Vmdk.DiskCreateType.MonolithicSparse);
+            vmdk.Content.Position = SectorSize;
+            vmdk.Content.Write(Pattern(value), 0, SectorSize);
+            return path;
+        }
+
         using var stream = File.Create(path);
         using DiscUtils.VirtualDisk disk = Path.GetExtension(name) switch
         {
@@ -76,7 +85,7 @@ public sealed class DifferencingImageTests : IDisposable
             _ => DiscUtils.Vdi.Disk.InitializeDynamic(stream, Ownership.None, Capacity),
         };
         disk.Content.Position = SectorSize;
-        disk.Content.Write(Pattern(1), 0, SectorSize);
+        disk.Content.Write(Pattern(value), 0, SectorSize);
         return path;
     }
 
@@ -97,6 +106,38 @@ public sealed class DifferencingImageTests : IDisposable
         disk.Content.Position = sector * SectorSize;
         Assert.Equal(SectorSize, disk.Content.Read(data, 0, SectorSize));
         return data;
+    }
+
+    private static string GetDifferencingPath(string path)
+        => Path.Combine(Path.GetDirectoryName(path)!, $"{Path.GetFileNameWithoutExtension(path)}_aimdiff{Path.GetExtension(path)}");
+
+    /// <summary>Creates a differencing image for the first image, and places it where the second one looks for it.</summary>
+    private static void CreateMisplaced(string actualParent, string requested)
+    {
+        Write(actualParent, sector: 2, value: 2);
+        File.Move(GetDifferencingPath(actualParent), GetDifferencingPath(requested));
+    }
+
+    /// <summary>
+    /// Verifies that the existing differencing image is not accepted, and that no file in the directory is
+    /// changed, added or still open afterwards.
+    /// </summary>
+    private Exception AssertNotReused(string path)
+    {
+        var before = Directory.GetFiles(directory).ToDictionary(file => file, File.ReadAllBytes);
+        OnExisting(e => e.Response = true);
+
+        var ex = Assert.ThrowsAny<Exception>(() => GetProviderDiscUtils(path, VirtualDiskAccess.ReadWriteOverlay));
+
+        Assert.Equal([GetDifferencingPath(path)], requests);
+
+        foreach (var file in before.Keys)
+        {
+            new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None).Dispose();
+        }
+
+        Assert.Equal(before, Directory.GetFiles(directory).ToDictionary(file => file, File.ReadAllBytes));
+        return ex.InnerException!;
     }
 
     private void AssertOriginalUnchanged() => Assert.Equal(original, File.ReadAllBytes(image));
@@ -147,19 +188,193 @@ public sealed class DifferencingImageTests : IDisposable
         Assert.Equal("sentinel", File.ReadAllText(differencing));
     }
 
+    [Theory]
+    [InlineData(".vhd")]
+    [InlineData(".vhdx")]
+    [InlineData(".vmdk")]
+    public void HandlerCanReuseExistingImage(string extension)
+    {
+        var path = CreateImage("reused" + extension);
+        var bytes = File.ReadAllBytes(path);
+        var existing = GetDifferencingPath(path);
+        Write(path, sector: 2, value: 2);
+        OnExisting(e => e.Response = true);
+
+        Write(path, sector: 3, value: 3);
+
+        Assert.Equal([existing], requests);
+        Assert.Equal(Pattern(1), ReadSector(existing, 1));
+        Assert.Equal(Pattern(2), ReadSector(existing, 2));
+        Assert.Equal(Pattern(3), ReadSector(existing, 3));
+        Assert.Equal(bytes, File.ReadAllBytes(path));
+    }
+
+    /// <summary>The stored location of the parent does not need to be written in the same way as the requested one.</summary>
     [Fact]
-    public void HandlerCanReuseExistingImage()
+    public void HandlerCanReuseExistingImageThroughAnotherPath()
     {
         CreateExisting();
         OnExisting(e => e.Response = true);
 
-        Write(image, sector: 3, value: 3);
+        Write(Path.Combine(directory, "IMAGE.VHD"), sector: 3, value: 3);
 
-        Assert.Equal([differencing], requests);
-        Assert.Equal(Pattern(1), ReadSector(differencing, 1));
+        Assert.Single(requests);
         Assert.Equal(Pattern(2), ReadSector(differencing, 2));
         Assert.Equal(Pattern(3), ReadSector(differencing, 3));
-        AssertOriginalUnchanged();
+    }
+
+    /// <summary>The requested image can be a differencing image itself.</summary>
+    [Theory]
+    [InlineData(".vhd")]
+    [InlineData(".vhdx")]
+    [InlineData(".vmdk")]
+    public void HandlerCanReuseNestedImage(string extension)
+    {
+        var path = CreateImage("base" + extension);
+        var middle = GetDifferencingPath(path);
+        var top = GetDifferencingPath(middle);
+        Write(path, sector: 2, value: 2);
+        Write(middle, sector: 3, value: 3);
+        var bytes = File.ReadAllBytes(path);
+        var middleBytes = File.ReadAllBytes(middle);
+        OnExisting(e => e.Response = true);
+
+        Write(middle, sector: 4, value: 4);
+
+        Assert.Equal([top], requests);
+
+        for (var sector = 1; sector <= 4; sector++)
+        {
+            Assert.Equal(Pattern((byte)sector), ReadSector(top, sector));
+        }
+
+        Assert.Equal(bytes, File.ReadAllBytes(path));
+        Assert.Equal(middleBytes, File.ReadAllBytes(middle));
+    }
+
+    /// <summary>The immediate parent needs to match, and not only the base image.</summary>
+    [Theory]
+    [InlineData(".vhd")]
+    [InlineData(".vhdx")]
+    [InlineData(".vmdk")]
+    public void SiblingOfNestedImageIsNotReused(string extension)
+    {
+        var path = CreateImage("base" + extension);
+        var middle = GetDifferencingPath(path);
+        Write(path, sector: 2, value: 2);
+        File.Move(middle, middle + ".saved");
+        Write(path, sector: 2, value: 3);
+        File.Move(middle, GetDifferencingPath(middle));
+        File.Move(middle + ".saved", middle);
+
+        Assert.IsType<InvalidDataException>(AssertNotReused(middle));
+    }
+
+    [Theory]
+    [InlineData(".vhd")]
+    [InlineData(".vhdx")]
+    [InlineData(".vmdk")]
+    public void DifferencingImageForAnotherParentIsNotReused(string extension)
+    {
+        var requested = CreateImage("requested" + extension);
+        CreateMisplaced(CreateImage("other" + extension, value: 5), requested);
+
+        Assert.IsType<InvalidDataException>(AssertNotReused(requested));
+    }
+
+    /// <summary>A copy of an image has the same identifier, but it can have been changed after that.</summary>
+    [Theory]
+    [InlineData(".vhd")]
+    [InlineData(".vhdx")]
+    [InlineData(".vmdk")]
+    public void DifferencingImageForCopyOfParentIsNotReused(string extension)
+    {
+        var requested = CreateImage("requested" + extension);
+        var copy = Path.Combine(directory, "copy" + extension);
+        File.Copy(requested, copy);
+
+        using (var disk = DiscUtils.VirtualDisk.OpenDisk(copy, FileAccess.ReadWrite)!)
+        {
+            disk.Content.Position = SectorSize;
+            disk.Content.Write(Pattern(5), 0, SectorSize);
+        }
+
+        CreateMisplaced(copy, requested);
+
+        Assert.IsType<InvalidDataException>(AssertNotReused(requested));
+    }
+
+    [Theory]
+    [InlineData(".vhd")]
+    [InlineData(".vhdx")]
+    [InlineData(".vmdk")]
+    [InlineData(".vdi")]
+    public void StandaloneImageIsNotReused(string extension)
+    {
+        var requested = CreateImage("requested" + extension);
+        CreateImage("requested_aimdiff" + extension, value: 5);
+
+        Assert.IsType<InvalidDataException>(AssertNotReused(requested));
+    }
+
+    /// <summary>The path still leads to the requested image, but it is not the same image anymore.</summary>
+    [Theory]
+    [InlineData(".vhd")]
+    [InlineData(".vhdx")]
+    [InlineData(".vmdk")]
+    public void DifferencingImageForReplacedParentIsNotReused(string extension)
+    {
+        var requested = CreateImage("requested" + extension);
+        Write(requested, sector: 2, value: 2);
+        File.Delete(requested);
+        CreateImage("requested" + extension, value: 5);
+
+        AssertNotReused(requested);
+    }
+
+    [Theory]
+    [InlineData(".vhd")]
+    [InlineData(".vhdx")]
+    [InlineData(".vmdk")]
+    public void DifferencingImageWithoutParentIsNotReused(string extension)
+    {
+        var requested = CreateImage("requested" + extension);
+        var other = CreateImage("other" + extension);
+        CreateMisplaced(other, requested);
+        File.Delete(other);
+
+        Assert.IsType<IOException>(AssertNotReused(requested));
+    }
+
+    /// <summary>An application can select another file when the existing one belongs to another image.</summary>
+    [Theory]
+    [InlineData(".vhd")]
+    [InlineData(".vhdx")]
+    [InlineData(".vmdk")]
+    public void CreationErrorHandlerCanSelectNewPathForRejectedImage(string extension)
+    {
+        var requested = CreateImage("requested" + extension);
+        var actualParent = CreateImage("other" + extension, value: 5);
+        CreateMisplaced(actualParent, requested);
+        var rejected = GetDifferencingPath(requested);
+        var bytes = new[] { requested, actualParent, rejected }.ToDictionary(file => file, File.ReadAllBytes);
+        var selected = Path.Combine(directory, "selected" + extension);
+        Exception? error = null;
+        OnExisting(e => e.Response = true);
+        OnCreationError(e =>
+        {
+            error = e.Exception;
+            e.Handled = e.Path != selected;
+            e.Path = selected;
+        });
+
+        Write(requested, sector: 3, value: 3);
+
+        Assert.IsType<InvalidDataException>(error);
+        Assert.Equal(Pattern(1), ReadSector(selected, 1));
+        Assert.Equal(Pattern(0), ReadSector(selected, 2));
+        Assert.Equal(Pattern(3), ReadSector(selected, 3));
+        Assert.All(bytes, file => Assert.Equal(file.Value, File.ReadAllBytes(file.Key)));
     }
 
     [Fact]
@@ -265,6 +480,32 @@ public sealed class DifferencingImageTests : IDisposable
         Assert.IsType<IOException>(error);
         Assert.Equal(existing, File.ReadAllBytes(differencing));
         Assert.Equal(Pattern(3), ReadSector(other, 3));
+    }
+
+    /// <summary>The rejected image is closed when the event is raised, so that the application can move it.</summary>
+    [Theory]
+    [InlineData(".vhd")]
+    [InlineData(".vhdx")]
+    [InlineData(".vmdk")]
+    public void CreationErrorHandlerCanMoveRejectedImage(string extension)
+    {
+        var requested = CreateImage("requested" + extension);
+        CreateMisplaced(CreateImage("other" + extension, value: 5), requested);
+        var rejected = GetDifferencingPath(requested);
+        var moved = rejected + ".moved";
+        var bytes = File.ReadAllBytes(rejected);
+        OnExisting(e => e.Response = true);
+        OnCreationError(e =>
+        {
+            File.Move(e.Path!, moved);
+            e.Handled = true;
+        });
+
+        Write(requested, sector: 3, value: 3);
+
+        Assert.Equal(bytes, File.ReadAllBytes(moved));
+        Assert.Equal(Pattern(1), ReadSector(rejected, 1));
+        Assert.Equal(Pattern(3), ReadSector(rejected, 3));
     }
 
     /// <summary>A file that cannot be reused is kept, and the application can still select another one.</summary>

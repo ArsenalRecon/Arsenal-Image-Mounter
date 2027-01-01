@@ -799,8 +799,7 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
 
                             if (UseExistingDifferencingDisk(ref DifferencingPath))
                             {
-                                diffDisk = ProviderStorage.OpenDisk(() => VirtualDisk.OpenDisk(DifferencingPath, System.IO.FileAccess.ReadWrite)
-                                    ?? throw new InvalidDataException($"Failed to open existing diff image '{DifferencingPath}'"));
+                                diffDisk = OpenDifferencingDisk(DifferencingPath, Imagefile);
 
                                 Disk.Dispose();
 
@@ -827,9 +826,13 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
                         break;
                     }
                     catch (Exception ex)
-                    when (!ex.Enumerate().OfType<OperationCanceledException>().Any()
-                        && HandleDifferencingDiskCreationError(ex, ref DifferencingPath))
+                    when (!ex.Enumerate().OfType<OperationCanceledException>().Any())
                     {
+                        // Not in the exception filter, because a rejected file is still open when that runs.
+                        if (!HandleDifferencingDiskCreationError(ex, ref DifferencingPath))
+                        {
+                            throw;
+                        }
                     }
                 }
 
@@ -867,6 +870,122 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
         }
     }
 
+    private static VirtualDisk OpenDifferencingDisk(string differencingPath, string parentPath)
+    {
+        VirtualDisk Open(FileAccess access)
+            => ProviderStorage.OpenDisk(() => VirtualDisk.OpenDisk(differencingPath, access)
+                ?? throw new InvalidDataException($"Failed to open existing diff image '{differencingPath}'"));
+
+        // Some formats update the file as soon as it is opened for writing, so this needs to be known before that.
+        using (var disk = Open(FileAccess.Read))
+        {
+            VerifyParent(disk.Layers.First(), differencingPath, parentPath);
+        }
+
+        return Open(FileAccess.ReadWrite);
+    }
+
+    /// <summary>
+    /// Verifies that the file that DiscUtils has opened as immediate parent is the requested image. An identifier
+    /// is not enough, because copies of an image have the same one. A path is not enough, because the image
+    /// that it leads to can have been replaced.
+    /// </summary>
+    private static void VerifyParent(VirtualDiskLayer differencing, string differencingPath, string parentPath)
+    {
+        if (!differencing.NeedsParent)
+        {
+            throw new InvalidDataException($"'{differencingPath}' is not a differencing image.");
+        }
+
+        // DiscUtils also uses the first location that exists.
+        var locator = differencing.RelativeFileLocator!;
+        var actualParent = locator.GetFullPath(differencing.GetParentLocations().First(locator.Exists));
+
+        if (!IsSameFile(actualParent, parentPath))
+        {
+            throw new InvalidDataException($"The parent of differencing image '{differencingPath}' is '{actualParent}' and not '{parentPath}'.");
+        }
+
+        switch (differencing)
+        {
+            case DiscUtils.Vhd.DiskImageFile:
+            case DiscUtils.Vhdx.DiskImageFile:
+                // DiscUtils has compared the identifiers when it opened the parent.
+                break;
+
+            case DiscUtils.Vmdk.DiskImageFile:
+                if (GetVmdkContentId(differencingPath, "parentCID") is not { } parentId
+                    || parentId != GetVmdkContentId(actualParent, "CID"))
+                {
+                    throw new InvalidDataException($"'{actualParent}' has been changed or replaced after differencing image '{differencingPath}' was created.");
+                }
+
+                break;
+
+            default:
+                throw new NotSupportedException($"Cannot verify the parent of differencing image '{differencingPath}'.");
+        }
+    }
+
+    private static bool IsSameFile(string path1, string path2)
+    {
+        if (string.Equals(Path.GetFullPath(path1), Path.GetFullPath(path2), StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        {
+            return false;
+        }
+
+        // Identifiers can be reused when a file is deleted, so both files need to be open at the same time.
+        using var file1 = new FileStream(path1, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var file2 = new FileStream(path2, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var id1 = NativeFileIO.ByHandleFileInformation.FromHandle(file1.SafeFileHandle);
+        var id2 = NativeFileIO.ByHandleFileInformation.FromHandle(file2.SafeFileHandle);
+
+        return id1.FileIndexAndSequence != 0
+            && id1.FileIndexAndSequence == id2.FileIndexAndSequence
+            && id1.VolumeSerialNumber == id2.VolumeSerialNumber;
+    }
+
+    /// <summary>
+    /// Reads a content identifier from a VMDK descriptor. DiscUtils neither compares these nor makes them available.
+    /// </summary>
+    private static uint? GetVmdkContentId(string path, string name)
+    {
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var binary = new BinaryReader(file);
+        Stream descriptor = file;
+
+        // "KDMV" starts a sparse extent with an embedded descriptor. Other files are the descriptor itself.
+        if (file.Length >= 512 && binary.ReadUInt32() == 0x564D444B)
+        {
+            file.Position = 28;
+            var offset = binary.ReadInt64() * 512;
+            var length = binary.ReadInt64() * 512;
+            descriptor = new SubStream(file, offset, length);
+        }
+
+        descriptor.Position = 0;
+        using var reader = new StreamReader(descriptor);
+
+        while (reader.ReadLine() is { } line)
+        {
+            var parts = line.Split('=');
+
+            if (parts.Length == 2
+                && parts[0].Trim().Equals(name, StringComparison.OrdinalIgnoreCase)
+                && uint.TryParse(parts[1].Trim(), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var id))
+            {
+                return id;
+            }
+        }
+
+        return null;
+    }
+
     private static VirtualDisk CreateDifferencingDisk(VirtualDisk parent, string differencingPath)
     {
         // DiscUtils truncates existing files. Reserve the name, so that this can only happen to a new file.
@@ -895,8 +1014,9 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
     /// <summary>
     /// Raised when a differencing image cannot be opened or created in
     /// <see cref="VirtualDiskAccess.ReadWriteOverlay"/> mode. This includes an existing file when nothing
-    /// handles <see cref="UseExistingDifferencingDiskUserRequest"/>. Set <see cref="PathExceptionEventArgs.Handled"/>
-    /// to try again, usually with another <see cref="PathExceptionEventArgs.Path"/>.
+    /// handles <see cref="UseExistingDifferencingDiskUserRequest"/>, and one that does not belong to the requested
+    /// image. Such files are not changed. Set <see cref="PathExceptionEventArgs.Handled"/> to try again, usually
+    /// with another <see cref="PathExceptionEventArgs.Path"/>.
     /// </summary>
     public static event EventHandler<PathExceptionEventArgs>? DifferencingDiskCreationError;
 
@@ -921,8 +1041,8 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
         public string? Path { get; set; }
 
         /// <summary>
-        /// True to open the file at <see cref="Path"/> and keep the changes in it. False, which is the default,
-        /// to delete it and create a new one.
+        /// True to open the file at <see cref="Path"/> and keep the changes in it. It needs to be a differencing image
+        /// with the requested image as immediate parent. False, which is the default, to delete it and create a new one.
         /// </summary>
         public bool Response { get; set; }
     }
