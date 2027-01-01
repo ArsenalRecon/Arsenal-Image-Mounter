@@ -1,0 +1,162 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|ARM64">
+      <Configuration>Release</Configuration>
+      <Platform>ARM64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{FE1C73A4-3C45-409D-8056-3C59D4BD8160}</ProjectGuid>
+    <RootNamespace>VhdAccess</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <!-- Use the standard C++ compile/link targets with an explicit native driver
+       link. No WDM image flag, package generation, deployment or signing. -->
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <PlatformToolset>v143</PlatformToolset>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <WholeProgramOptimization>false</WholeProgramOptimization>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <TargetName>VhdAccess</TargetName>
+    <TargetExt>.sys</TargetExt>
+    <OutDir>$(ProjectDir)build\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(OutDir)obj\</IntDir>
+    <GenerateManifest>false</GenerateManifest>
+    <LinkIncremental>false</LinkIncremental>
+    <KitHeaders>$(WindowsSdkDir)Include\$(WindowsTargetPlatformVersion)\</KitHeaders>
+    <KitLibs>$(WindowsSdkDir)Lib\$(WindowsTargetPlatformVersion)\</KitLibs>
+    <KernelLibs>$(KitLibs)km\$(Platform)\</KernelLibs>
+    <MachineDefine Condition="'$(Platform)'=='x64'">_AMD64_</MachineDefine>
+    <MachineDefine Condition="'$(Platform)'=='ARM64'">_ARM64_</MachineDefine>
+    <ArmRuntime Condition="'$(Platform)'=='ARM64'">$(KitLibs)um\arm64\arm64rt.lib</ArmRuntime>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <CompileAs>CompileAsC</CompileAs>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <IgnoreStandardIncludePath>true</IgnoreStandardIncludePath>
+      <AdditionalIncludeDirectories>$(ProjectDir)include;$(ProjectDir)src\common;$(ProjectDir)src\kernel;$(KitHeaders)km\crt;$(VCToolsInstallDir)include;$(KitHeaders)km;$(KitHeaders)shared</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>$(MachineDefine);_WIN64;_WIN32_WINNT=0x0A00;NTDDI_VERSION=0x0A000008;POOL_ZERO_DOWN_LEVEL_SUPPORT;WIN9X_COMPAT_SPINLOCK;VHD_KERNEL_AUTOMATIC_HOST_RECLAIM=1;VHD_KERNEL_TAIL_MAINTENANCE=0;VHD_DYNAMIC_IMAGE_ZERO_AWARE_FILE_WRITE=0</PreprocessorDefinitions>
+      <Optimization>MaxSpeed</Optimization>
+      <BufferSecurityCheck>true</BufferSecurityCheck>
+      <OmitDefaultLibName>true</OmitDefaultLibName>
+      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+      <ExceptionHandling>false</ExceptionHandling>
+      <RuntimeTypeInfo>false</RuntimeTypeInfo>
+      <FunctionLevelLinking>false</FunctionLevelLinking>
+      <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <AdditionalOptions>/kernel /GL- /Gw- /external:W0</AdditionalOptions>
+    </ClCompile>
+    <ResourceCompile>
+      <IgnoreStandardIncludePath>true</IgnoreStandardIncludePath>
+      <AdditionalIncludeDirectories>$(KitHeaders)shared;$(KitHeaders)um;$(ProjectDir)src\kernel</AdditionalIncludeDirectories>
+    </ResourceCompile>
+    <Link>
+      <Driver>Driver</Driver>
+      <SubSystem>Native</SubSystem>
+      <MinimumRequiredVersion>10.00</MinimumRequiredVersion>
+      <EntryPointSymbol>GsDriverEntry</EntryPointSymbol>
+      <ForceSymbolReferences>_load_config_used</ForceSymbolReferences>
+      <IgnoreAllDefaultLibraries>true</IgnoreAllDefaultLibraries>
+      <AdditionalDependencies>$(KernelLibs)ntoskrnl.lib;$(KernelLibs)hal.lib;$(KernelLibs)bufferoverflowfastfailk.lib;$(KernelLibs)wdmsec.lib;$(ArmRuntime)</AdditionalDependencies>
+      <OptimizeReferences>true</OptimizeReferences>
+      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+      <SetChecksum>true</SetChecksum>
+      <GenerateDebugInformation>DebugFull</GenerateDebugInformation>
+      <ProgramDatabaseFile>$(OutDir)$(TargetName).pdb</ProgramDatabaseFile>
+      <TreatLinkerWarningAsErrors>true</TreatLinkerWarningAsErrors>
+      <AdditionalOptions>/KERNEL /LTCG:OFF /MANIFEST:NO</AdditionalOptions>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="src\common\storage.c" />
+    <ClCompile Include="src\common\format.c" />
+    <ClCompile Include="src\common\layout.c" />
+    <ClCompile Include="src\common\metadata_io.c" />
+    <ClCompile Include="src\common\fixed.c" />
+    <ClCompile Include="src\common\fixed_writer.c" />
+    <ClCompile Include="src\common\dynamic.c" />
+    <ClCompile Include="src\common\parent_view.c" />
+    <ClCompile Include="src\common\sparse_overlay.c" />
+    <ClCompile Include="src\common\chain.c" />
+    <ClCompile Include="src\common\sparse_writer.c" />
+    <ClCompile Include="src\kernel\readonly_image.c" />
+    <ClCompile Include="src\kernel\readonly_chain.c" />
+    <ClCompile Include="src\kernel\fixed_image.c" />
+    <ClCompile Include="src\kernel\dynamic_image.c" />
+    <ClCompile Include="src\kernel\differencing_image.c" />
+    <ClCompile Include="src\kernel\zero_control.c" />
+    <ClCompile Include="src\kernel\tail_maintenance.c" />
+    <ClCompile Include="src\kernel\storage_kernel.c" />
+    <ClCompile Include="src\kernel\chain_kernel.c" />
+    <ClCompile Include="src\kernel\writable_kernel.c" />
+    <ClCompile Include="src\kernel\ram_budget.c" />
+    <ClCompile Include="src\kernel\awealloc_kernel.c" />
+    <ClCompile Include="src\kernel\driver.c" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="include\vhd\chain.h" />
+    <ClInclude Include="include\vhd\compaction.h" />
+    <ClInclude Include="include\vhd\differencing.h" />
+    <ClInclude Include="include\vhd\dynamic.h" />
+    <ClInclude Include="include\vhd\fixed_writer.h" />
+    <ClInclude Include="include\vhd\host.h" />
+    <ClInclude Include="include\vhd\sparse_writer.h" />
+    <ClInclude Include="include\vhd\status.h" />
+    <ClInclude Include="include\vhd\storage.h" />
+    <ClInclude Include="include\vhd\vhd.h" />
+    <ClInclude Include="src\common\block_zero_impl.h" />
+    <ClInclude Include="src\common\chain_read_detail.h" />
+    <ClInclude Include="src\common\compaction_impl.h" />
+    <ClInclude Include="src\common\fixed_admission.h" />
+    <ClInclude Include="src\common\format.h" />
+    <ClInclude Include="src\common\layout.h" />
+    <ClInclude Include="src\common\metadata_io.h" />
+    <ClInclude Include="src\common\parent_path.h" />
+    <ClInclude Include="src\common\parent_view.h" />
+    <ClInclude Include="src\common\sparse_overlay.h" />
+    <ClInclude Include="src\common\sparse_writer_block_zero.h" />
+    <ClInclude Include="src\common\zero_retirement_impl.h" />
+    <ClInclude Include="src\common\zero_write_impl.h" />
+    <ClInclude Include="src\kernel\awealloc_kernel.h" />
+    <ClInclude Include="src\kernel\chain_kernel.h" />
+    <ClInclude Include="src\kernel\differencing_image.h" />
+    <ClInclude Include="src\kernel\dynamic_image.h" />
+    <ClInclude Include="src\kernel\file_allocation_config.h" />
+    <ClInclude Include="src\kernel\fixed_image.h" />
+    <ClInclude Include="src\kernel\image_limits.h" />
+    <ClInclude Include="src\kernel\ram_budget.h" />
+    <ClInclude Include="src\kernel\ram_diagnostics.h" />
+    <ClInclude Include="src\kernel\readonly_chain.h" />
+    <ClInclude Include="src\kernel\readonly_image.h" />
+    <ClInclude Include="src\kernel\storage_kernel.h" />
+    <ClInclude Include="src\kernel\tail_maintenance.h" />
+    <ClInclude Include="src\kernel\tail_qualification_protocol.h" />
+    <ClInclude Include="src\kernel\tail_qualification.h" />
+    <ClInclude Include="src\kernel\writable_kernel.h" />
+    <ClInclude Include="src\kernel\zero_control.h" />
+    <ClInclude Include="src\kernel\vhdaccess_version.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="src\kernel\vhdaccess.rc" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="CheckVhdAccessProfile" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(Configuration)'!='Release' Or ('$(Platform)'!='x64' And '$(Platform)'!='ARM64')"
+           Text="VhdAccess supports Release for x64 and ARM64 only." />
+    <Error Condition="!Exists('$(KitHeaders)km\ntifs.h') Or !Exists('$(KernelLibs)ntoskrnl.lib')"
+           Text="Install the matching Windows SDK and WDK for $(WindowsTargetPlatformVersion) and $(Platform)." />
+  </Target>
+</Project>
