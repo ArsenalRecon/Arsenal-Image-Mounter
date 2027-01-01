@@ -10,8 +10,9 @@ Use a Visual Studio 2022 developer PowerShell with MSVC v143, the x64 and ARM64 
 
 ```powershell
 foreach ($arch in 'x64', 'ARM64') {
-    msbuild .\VhdAccess.vcxproj /t:Rebuild /p:Configuration=Release "/p:Platform=$arch" /m
+    msbuild .\VhdAccess.vcxproj /t:Rebuild /p:Configuration=Release "/p:Platform=$arch" /m "/bl:VhdAccess-$arch.binlog"
     if ($LASTEXITCODE) { throw "VhdAccess build failed for $arch" }
+    .\Test-VhdAccessBuild.ps1 -Platform $arch
     dumpbin /headers /imports /loadconfig ".\build\$arch\Release\VhdAccess.sys"
     if ($LASTEXITCODE) { throw "VhdAccess inspection failed for $arch" }
 }
@@ -19,7 +20,11 @@ foreach ($arch in 'x64', 'ARM64') {
 
 Only `Release|x64` and `Release|ARM64` select the project for a solution build. Outputs stay under `build\<platform>\Release`. The project uses the v143 compile and link targets with explicit kernel headers, libraries and native driver flags. The generic project type keeps driver packaging and deployment out of this build. Preserve plain `/DRIVER` for the non-PnP service and its SCM stop path. Keep the kernel CRT first among toolchain headers, the security-cookie entry point and the load configuration. ARM64 also needs the SDK's `arm64rt.lib`.
 
-Check the unsigned SYS and matching PDB for each architecture before package integration.
+The historical `msbld.cmd` configurations skip VhdAccess. Build the project directly to avoid requiring the older toolsets used by other solution projects. [VhdAccess.props](VhdAccess.props) shares the two configurations' settings. The additional forced include [BuildProfile.h](BuildProfile.h) checks the compiler, kernel mode, architecture and downlevel definitions without changing the 66 imported files.
+
+The [verification script](Test-VhdAccessBuild.ps1) runs separately on Windows with PowerShell 5.1 or later. It reads the unsigned SYS, native PDB and linker map for one build and throws on failure. Use `-OutputDirectory` for a custom output path. It checks the PE machine and flags, native subsystem version, mapped GS entry and cookie addresses, kernel import providers and known downlevel exclusions, version strings, original filename, checksum and SYS/PDB GUID and age. It reports the SYS hash. It uses Windows ImageHlp and DbgHelp locally and never loads the driver.
+
+Review the binary log, DUMPBIN output and version resource before package integration. The project uses installed tools. It does not reproduce the standalone builder's package hashes, object symbol audits or full per-symbol import check.
 
 - Confirm PE32+, target machine, native subsystem 10.00, a driver checksum, no WDM or uniprocessor-only flag, GS load configuration and the CodeView GUID and age against the PDB. Verify the file and product version 3.0.0.0, driver resource type and original name `VhdAccess.sys`.
 - Check imports against the intended Windows versions. The upstream downlevel check used build 17763 independently of the declaration target `NTDDI_WIN10_VB`. Reject imports of `ExAllocatePool2`, `ExAllocatePool3`, `MmGetPhysicalMemoryRangesEx2` and, on x64, `KeInitializeSpinLock`. Preserve the compatibility definitions and early `ExInitializeDriverRuntime(0)`.

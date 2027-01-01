@@ -13,10 +13,12 @@
     <MachineDefine Condition="'$(Platform)'=='x64'">_AMD64_</MachineDefine>
     <MachineDefine Condition="'$(Platform)'=='ARM64'">_ARM64_</MachineDefine>
     <ArmRuntime Condition="'$(Platform)'=='ARM64'">$(KitLibs)um\arm64\arm64rt.lib</ArmRuntime>
+    <VhdLibraries>$(KernelLibs)ntoskrnl.lib;$(KernelLibs)hal.lib;$(KernelLibs)bufferoverflowfastfailk.lib;$(KernelLibs)wdmsec.lib;$(ArmRuntime)</VhdLibraries>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
       <CompileAs>CompileAsC</CompileAs>
+      <ForcedIncludeFiles>$(ProjectDir)BuildProfile.h</ForcedIncludeFiles>
       <LanguageStandard_C>stdc11</LanguageStandard_C>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <IgnoreStandardIncludePath>true</IgnoreStandardIncludePath>
@@ -46,10 +48,12 @@
       <EntryPointSymbol>GsDriverEntry</EntryPointSymbol>
       <ForceSymbolReferences>_load_config_used</ForceSymbolReferences>
       <IgnoreAllDefaultLibraries>true</IgnoreAllDefaultLibraries>
-      <AdditionalDependencies>$(KernelLibs)ntoskrnl.lib;$(KernelLibs)hal.lib;$(KernelLibs)bufferoverflowfastfailk.lib;$(KernelLibs)wdmsec.lib;$(ArmRuntime)</AdditionalDependencies>
+      <AdditionalDependencies>$(VhdLibraries)</AdditionalDependencies>
       <OptimizeReferences>true</OptimizeReferences>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <SetChecksum>true</SetChecksum>
+      <GenerateMapFile>true</GenerateMapFile>
+      <MapFileName>$(OutDir)$(TargetName).map</MapFileName>
       <GenerateDebugInformation>DebugFull</GenerateDebugInformation>
       <ProgramDatabaseFile>$(OutDir)$(TargetName).pdb</ProgramDatabaseFile>
       <TreatLinkerWarningAsErrors>true</TreatLinkerWarningAsErrors>

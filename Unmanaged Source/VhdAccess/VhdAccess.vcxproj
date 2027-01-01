@@ -79,6 +79,7 @@
     <ClCompile Include="src\kernel\driver.c" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="BuildProfile.h" />
     <ClInclude Include="include\vhd\chain.h" />
     <ClInclude Include="include\vhd\compaction.h" />
     <ClInclude Include="include\vhd\differencing.h" />
@@ -129,7 +130,13 @@
   <Target Name="CheckVhdAccessProfile" BeforeTargets="PrepareForBuild">
     <Error Condition="'$(Configuration)'!='Release' Or ('$(Platform)'!='x64' And '$(Platform)'!='ARM64')"
            Text="VhdAccess supports Release for x64 and ARM64 only." />
-    <Error Condition="!Exists('$(KitHeaders)km\ntifs.h') Or !Exists('$(KernelLibs)ntoskrnl.lib')"
-           Text="Install the matching Windows SDK and WDK for $(WindowsTargetPlatformVersion) and $(Platform)." />
+    <ItemGroup>
+      <VhdBuildInput Include="$(KitHeaders)km\ntifs.h;$(KitHeaders)km\wdmsec.h;$(KitHeaders)km\crt;$(VCToolsInstallDir)include" />
+      <VhdBuildInput Include="$(KitHeaders)um;$(KitHeaders)shared" />
+      <VhdBuildInput Include="$(VhdLibraries)" />
+    </ItemGroup>
+    <Message Importance="High" Text="VhdAccess $(Platform) using MSVC $(VCToolsVersion) and kit $(WindowsTargetPlatformVersion) in $(WindowsSdkDir)" />
+    <Error Condition="!Exists('%(VhdBuildInput.Identity)')"
+           Text="Missing VhdAccess build input '%(VhdBuildInput.Identity)'. Check the v143 tools and matching SDK/WDK for $(WindowsTargetPlatformVersion) and $(Platform)." />
   </Target>
 </Project>
