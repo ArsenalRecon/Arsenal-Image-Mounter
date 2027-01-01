@@ -773,21 +773,34 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
                 {
                     try
                     {
+                        VirtualDisk diffDisk;
+
                         if (File.Exists(DifferencingPath))
                         {
+                            var existingPath = DifferencingPath;
+
                             if (UseExistingDifferencingDisk(ref DifferencingPath))
                             {
-                                Disk?.Dispose();
-                                Disk = ProviderStorage.OpenDisk(() => VirtualDisk.OpenDisk(DifferencingPath, System.IO.FileAccess.ReadWrite)
+                                diffDisk = ProviderStorage.OpenDisk(() => VirtualDisk.OpenDisk(DifferencingPath, System.IO.FileAccess.ReadWrite)
                                     ?? throw new InvalidDataException($"Failed to open existing diff image '{DifferencingPath}'"));
 
+                                Disk.Dispose();
+
+                                Disk = diffDisk;
+
                                 break;
+                            }
+
+                            if (DifferencingPath != existingPath)
+                            {
+                                // The application has only decided about the previous file.
+                                continue;
                             }
 
                             File.Delete(DifferencingPath);
                         }
 
-                        var diffDisk = ProviderStorage.OpenDisk(() => Disk.CreateDifferencingDisk(DifferencingPath));
+                        diffDisk = CreateDifferencingDisk(Disk, DifferencingPath);
 
                         Disk.Dispose();
 
@@ -836,6 +849,22 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
         }
     }
 
+    private static VirtualDisk CreateDifferencingDisk(VirtualDisk parent, string differencingPath)
+    {
+        // DiscUtils truncates existing files. Reserve the name, so that this can only happen to a new file.
+        new FileStream(differencingPath, FileMode.CreateNew).Dispose();
+
+        try
+        {
+            return ProviderStorage.OpenDisk(() => parent.CreateDifferencingDisk(differencingPath));
+        }
+        catch
+        {
+            File.Delete(differencingPath);
+            throw;
+        }
+    }
+
     public class PathExceptionEventArgs : EventArgs
     {
         public Exception? Exception { get; set; }
@@ -845,6 +874,12 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
         public bool Handled { get; set; }
     }
 
+    /// <summary>
+    /// Raised when a differencing image cannot be opened or created in
+    /// <see cref="VirtualDiskAccess.ReadWriteOverlay"/> mode. This includes an existing file when nothing
+    /// handles <see cref="UseExistingDifferencingDiskUserRequest"/>. Set <see cref="PathExceptionEventArgs.Handled"/>
+    /// to try again, usually with another <see cref="PathExceptionEventArgs.Path"/>.
+    /// </summary>
     public static event EventHandler<PathExceptionEventArgs>? DifferencingDiskCreationError;
 
     private static bool HandleDifferencingDiskCreationError(Exception ex, ref string differencingPath)
@@ -864,21 +899,35 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
 
     public class PathRequestEventArgs : EventArgs
     {
+        /// <summary>Path to the existing file. Can be changed to use another file.</summary>
         public string? Path { get; set; }
 
+        /// <summary>
+        /// True to open the file at <see cref="Path"/> and keep the changes in it. False, which is the default,
+        /// to delete it and create a new one.
+        /// </summary>
         public bool Response { get; set; }
     }
 
+    /// <summary>
+    /// Raised in <see cref="VirtualDiskAccess.ReadWriteOverlay"/> mode when the differencing image already exists.
+    /// A handler decides whether the file is used or replaced, see <see cref="PathRequestEventArgs.Response"/>. It is
+    /// asked again if it selects another existing file to replace. It can throw <see cref="OperationCanceledException"/>
+    /// to cancel and keep the file. Without a handler, the file is kept and the operation fails.
+    /// </summary>
     public static event EventHandler<PathRequestEventArgs>? UseExistingDifferencingDiskUserRequest;
 
     private static bool UseExistingDifferencingDisk(ref string differencingPath)
     {
+        var userRequest = UseExistingDifferencingDiskUserRequest
+            ?? throw new IOException($"Differencing image '{differencingPath}' already exists and may contain changes from an earlier session. Move or rename it to create a new one.");
+
         var e = new PathRequestEventArgs
         {
             Path = differencingPath
         };
 
-        UseExistingDifferencingDiskUserRequest?.Invoke(null, e);
+        userRequest(null, e);
 
         differencingPath = e.Path;
 
