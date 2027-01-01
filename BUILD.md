@@ -29,6 +29,12 @@ dotnet build "Managed Source\Arsenal.ImageMounter\Arsenal.ImageMounter.csproj" -
 
 The API project restores DiscUtils and native support packages from NuGet. Ensure local native binaries/packages match the source being tested when changing interop. The solution includes setup tools, Windows GUI/service components and TestProject; use a Windows build host for these. Portable managed compilation does not imply driver or mount support on other platforms.
 
+The managed solution excludes the retired [MountTool sample](Managed%20Source/ArsenalImageMounterMountTool). [GUI Setup](Managed%20Source/ArsenalImageMounterGUISetup) embeds its own `EULA.txt` and the driver archive from `DriverSetup`. To check the setup project independently, run the following from the repository root.
+
+```bat
+dotnet build "Managed Source\ArsenalImageMounterGUISetup\ArsenalImageMounterGUISetup.vbproj" -c Release
+```
+
 ## Verification and release
 
 Exercise affected components using disposable images and isolated Windows test VMs; record OS, architecture, toolchain, driver version and actual scenario results. Include relevant read-only, writable, error/cleanup and lifecycle cases. A build does not verify installed driver behavior or production signing. Use Driver Verifier where appropriate in a dedicated test VM.
