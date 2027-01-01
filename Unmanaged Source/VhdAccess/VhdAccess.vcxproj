@@ -18,66 +18,38 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <!-- Use the standard C++ compile/link targets with an explicit native driver
        link. No WDM image flag, package generation, deployment or signing. -->
-  <PropertyGroup Label="Configuration">
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <PlatformToolset>v143</PlatformToolset>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <WholeProgramOptimization>false</WholeProgramOptimization>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'" Label="Configuration">
     <ConfigurationType>Application</ConfigurationType>
     <PlatformToolset>v143</PlatformToolset>
     <UseDebugLibraries>false</UseDebugLibraries>
     <WholeProgramOptimization>false</WholeProgramOptimization>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
-  <PropertyGroup>
-    <TargetName>VhdAccess</TargetName>
-    <TargetExt>.sys</TargetExt>
-    <OutDir>$(ProjectDir)build\$(Platform)\$(Configuration)\</OutDir>
-    <IntDir>$(OutDir)obj\</IntDir>
-    <GenerateManifest>false</GenerateManifest>
-    <LinkIncremental>false</LinkIncremental>
-    <KitHeaders>$(WindowsSdkDir)Include\$(WindowsTargetPlatformVersion)\</KitHeaders>
-    <KitLibs>$(WindowsSdkDir)Lib\$(WindowsTargetPlatformVersion)\</KitLibs>
-    <KernelLibs>$(KitLibs)km\$(Platform)\</KernelLibs>
-    <MachineDefine Condition="'$(Platform)'=='x64'">_AMD64_</MachineDefine>
-    <MachineDefine Condition="'$(Platform)'=='ARM64'">_ARM64_</MachineDefine>
-    <ArmRuntime Condition="'$(Platform)'=='ARM64'">$(KitLibs)um\arm64\arm64rt.lib</ArmRuntime>
-  </PropertyGroup>
-  <ItemDefinitionGroup>
-    <ClCompile>
-      <CompileAs>CompileAsC</CompileAs>
-      <LanguageStandard_C>stdc11</LanguageStandard_C>
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <IgnoreStandardIncludePath>true</IgnoreStandardIncludePath>
-      <AdditionalIncludeDirectories>$(ProjectDir)include;$(ProjectDir)src\common;$(ProjectDir)src\kernel;$(KitHeaders)km\crt;$(VCToolsInstallDir)include;$(KitHeaders)km;$(KitHeaders)shared</AdditionalIncludeDirectories>
-      <PreprocessorDefinitions>$(MachineDefine);_WIN64;_WIN32_WINNT=0x0A00;NTDDI_VERSION=0x0A000008;POOL_ZERO_DOWN_LEVEL_SUPPORT;WIN9X_COMPAT_SPINLOCK;VHD_KERNEL_AUTOMATIC_HOST_RECLAIM=1;VHD_KERNEL_TAIL_MAINTENANCE=0;VHD_DYNAMIC_IMAGE_ZERO_AWARE_FILE_WRITE=0</PreprocessorDefinitions>
-      <Optimization>MaxSpeed</Optimization>
-      <BufferSecurityCheck>true</BufferSecurityCheck>
-      <OmitDefaultLibName>true</OmitDefaultLibName>
-      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
-      <ExceptionHandling>false</ExceptionHandling>
-      <RuntimeTypeInfo>false</RuntimeTypeInfo>
-      <FunctionLevelLinking>false</FunctionLevelLinking>
-      <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
-      <WarningLevel>Level4</WarningLevel>
-      <TreatWarningAsError>true</TreatWarningAsError>
-      <AdditionalOptions>/kernel /GL- /Gw- /external:W0</AdditionalOptions>
-    </ClCompile>
-    <ResourceCompile>
-      <IgnoreStandardIncludePath>true</IgnoreStandardIncludePath>
-      <AdditionalIncludeDirectories>$(KitHeaders)shared;$(KitHeaders)um;$(ProjectDir)src\kernel</AdditionalIncludeDirectories>
-    </ResourceCompile>
+  <ImportGroup Label="ExtensionSettings" />
+  <ImportGroup Label="Shared" />
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <Import Project="VhdAccess.props" />
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">
+    <Import Project="VhdAccess.props" />
+  </ImportGroup>
+  <PropertyGroup Label="UserMacros" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'" />
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <Link>
-      <Driver>Driver</Driver>
-      <SubSystem>Native</SubSystem>
-      <MinimumRequiredVersion>10.00</MinimumRequiredVersion>
-      <EntryPointSymbol>GsDriverEntry</EntryPointSymbol>
-      <ForceSymbolReferences>_load_config_used</ForceSymbolReferences>
-      <IgnoreAllDefaultLibraries>true</IgnoreAllDefaultLibraries>
-      <AdditionalDependencies>$(KernelLibs)ntoskrnl.lib;$(KernelLibs)hal.lib;$(KernelLibs)bufferoverflowfastfailk.lib;$(KernelLibs)wdmsec.lib;$(ArmRuntime)</AdditionalDependencies>
-      <OptimizeReferences>true</OptimizeReferences>
-      <EnableCOMDATFolding>true</EnableCOMDATFolding>
-      <SetChecksum>true</SetChecksum>
-      <GenerateDebugInformation>DebugFull</GenerateDebugInformation>
-      <ProgramDatabaseFile>$(OutDir)$(TargetName).pdb</ProgramDatabaseFile>
-      <TreatLinkerWarningAsErrors>true</TreatLinkerWarningAsErrors>
-      <AdditionalOptions>/KERNEL /LTCG:OFF /MANIFEST:NO</AdditionalOptions>
+      <TargetMachine>MachineX64</TargetMachine>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">
+    <Link>
+      <TargetMachine>MachineARM64</TargetMachine>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -153,6 +125,7 @@
     <ResourceCompile Include="src\kernel\vhdaccess.rc" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets" />
   <Target Name="CheckVhdAccessProfile" BeforeTargets="PrepareForBuild">
     <Error Condition="'$(Configuration)'!='Release' Or ('$(Platform)'!='x64' And '$(Platform)'!='ARM64')"
            Text="VhdAccess supports Release for x64 and ARM64 only." />
