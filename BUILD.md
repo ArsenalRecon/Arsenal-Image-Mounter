@@ -18,7 +18,7 @@ The earlier [How-to-build.md](How-to-build.md) documented Visual Studio 2017–2
 
 ### VhdAccess
 
-The [VhdAccess project](Unmanaged%20Source/VhdAccess/README.md) builds an unsigned native driver with v143 and matching SDK and WDK 10.0.26100.0 headers and libraries. Select `Release|x64` or `Release|ARM64` for this project. The historical configurations above skip it. The project directory contains the separate build, host-test and binary verification instructions.
+The [VhdAccess project](Unmanaged%20Source/VhdAccess/README.md) builds an unsigned native driver with v143 and matching SDK and WDK 10.0.26100.0 headers and libraries. Select `Release|x64` or `Release|ARM64` for this project. `msbld.cmd` builds both through the `Win8.1 Release` configuration, and the project's `bldfre.cmd` and `bldchk.cmd` stage the results. The project directory contains the separate build, host-test and binary verification instructions.
 
 ## Managed source
 
