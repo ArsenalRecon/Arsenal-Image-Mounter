@@ -16,7 +16,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <EmbeddedResource Include="..\ArsenalImageMounterMountTool\EULA.txt" />
+    <EmbeddedResource Include="EULA.txt" />
     <EmbeddedResource Include="..\..\DriverSetup\DriverFiles.zip" Link="DriverFiles.zip" />
   </ItemGroup>
 
