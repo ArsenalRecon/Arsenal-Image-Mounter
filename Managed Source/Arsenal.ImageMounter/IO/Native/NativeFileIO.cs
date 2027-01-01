@@ -4756,11 +4756,8 @@ Currently, the following application has files open on this volume:
     /// <remarks>Each value includes every extent, including those on other disks. No handles are retained.</remarks>
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public static IReadOnlyDictionary<string, DiskExtent[]> GetDiskVolumeSnapshot(uint diskNumber, CancellationToken token)
-        => CollectDiskVolumes(diskNumber, VolumeEnumerator.Volumes, name =>
-        {
-            using var volume = new DiskDevice(name.TrimEnd('\\'), 0);
-            return volume.GetVolumeExtentsForDiscovery();
-        }, token);
+        => CollectDiskVolumes(diskNumber, VolumeEnumerator.Volumes, static name => new DiskDevice(name.TrimEnd('\\'), 0),
+                              static volume => volume.GetVolumeExtentsForDiscovery(), token);
 
     internal static DiskExtent[]? GetSnapshotExtents(SafeFileHandle volume, DeviceType? type,
         Func<SafeFileHandle, DiskExtent[]> readExtents, Func<SafeFileHandle, bool> isFloppy)
@@ -4800,25 +4797,52 @@ Currently, the following application has files open on this volume:
 
     // A failed name may belong to a retiring sibling or to the selected disk.
     // Earlier matches can disprove a later snapshot, never authorize removal.
-    internal sealed class VolumeNotPresentException(string name, Win32Exception error,
-                                                     IReadOnlyDictionary<string, DiskExtent[]> observed)
+    internal enum VolumeDiscoveryOperation
+    {
+        Open,
+        ReadExtents
+    }
+
+    internal sealed class VolumeNotPresentException(string name, VolumeDiscoveryOperation operation,
+                                                    Win32Exception error, IReadOnlyDictionary<string, DiskExtent[]> observed)
         : IOException($"Cannot determine disk membership for {name}.", error)
     {
+        internal VolumeDiscoveryOperation Operation { get; } = operation;
+        internal Guid? VolumeId { get; } = ParseVolumeId(name);
+
+        private static Guid? ParseVolumeId(string name)
+        {
+            const string prefix = @"\\?\Volume";
+            var path = name.TrimEnd('\\');
+            return path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && path.Length == prefix.Length + 38
+                && Guid.TryParseExact(path.Substring(prefix.Length), "B", out var id) && id != Guid.Empty ? id : null;
+        }
+
+        internal bool RepeatsExtentFailure(IOException first)
+            => Operation == VolumeDiscoveryOperation.ReadExtents && VolumeId.HasValue
+                && first is VolumeNotPresentException { Operation: VolumeDiscoveryOperation.ReadExtents } previous
+                && previous.VolumeId == VolumeId;
+
         internal IReadOnlyDictionary<string, DiskExtent[]> Observed { get; }
             = observed.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray(), StringComparer.OrdinalIgnoreCase);
     }
 
-    internal static IReadOnlyDictionary<string, DiskExtent[]> CollectDiskVolumes(uint diskNumber,
-        IEnumerable<string> names, Func<string, DiskExtent[]?> query, CancellationToken token)
+    internal static IReadOnlyDictionary<string, DiskExtent[]> CollectDiskVolumes<TVolume>(uint diskNumber,
+        IEnumerable<string> names, Func<string, TVolume> open, Func<TVolume, DiskExtent[]?> query, CancellationToken token)
+        where TVolume : IDisposable
     {
         var result = new Dictionary<string, DiskExtent[]>(StringComparer.OrdinalIgnoreCase);
         token.ThrowIfCancellationRequested();
         foreach (var name in names.Distinct(StringComparer.OrdinalIgnoreCase))
         {
             token.ThrowIfCancellationRequested();
+            VolumeDiscoveryOperation? operation = VolumeDiscoveryOperation.Open;
             try
             {
-                var extents = query(name);
+                using var volume = open(name);
+                operation = VolumeDiscoveryOperation.ReadExtents;
+                var extents = query(volume);
+                operation = null;
                 if (extents is { Length: 0 })
                 {
                     throw new InvalidDataException("No disk extents.");
@@ -4832,8 +4856,8 @@ Currently, the following application has files open on this volume:
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 token.ThrowIfCancellationRequested();
-                throw ex is Win32Exception { NativeErrorCode: NativeConstants.ERROR_NO_SUCH_DEVICE } missing
-                    ? new VolumeNotPresentException(name, missing, result)
+                throw operation is { } failed && ex is Win32Exception { NativeErrorCode: NativeConstants.ERROR_NO_SUCH_DEVICE } missing
+                    ? new VolumeNotPresentException(name, failed, missing, result)
                     : new IOException($"Cannot determine disk membership for {name}.", ex);
             }
         }

@@ -20,6 +20,75 @@ using System.Threading;
 
 namespace Arsenal.ImageMounter;
 
+/// <summary>
+/// Two initial scans failed reading the same volume's extents. No volume preparation
+/// or removal was submitted. The caller may resume discovery once after a delay.
+/// </summary>
+public sealed class DeviceRemovalDiscoveryException : IOException
+{
+    internal DeviceRemovalDiscoveryException(Guid volumeId, DeviceRemovalDiscoveryTarget target)
+        : base($"Cannot rediscover volumes on device {target.DeviceNumber:X6}.", target.Failures)
+    {
+        VolumeId = volumeId;
+        Target = target;
+    }
+
+    /// <summary>Gets the volume whose disk membership could not be determined.</summary>
+    public Guid VolumeId { get; }
+
+    /// <summary>Gets the original selection for <see cref="ScsiAdapter.ResumeDeviceRemoval"/>.</summary>
+    public DeviceRemovalDiscoveryTarget Target { get; }
+}
+
+/// <summary>
+/// A single-use continuation for safe discovery. Retains no handles and cannot authorize force.
+/// Keep the original selection and backing service alive. Assignment generations are process-local.
+/// </summary>
+public sealed class DeviceRemovalDiscoveryTarget
+{
+    private readonly Dictionary<string, DiskExtent[]> observed;
+    private int used;
+
+    internal DeviceRemovalDiscoveryTarget(AdapterAssignments.Assignment assignment, RemovalDisk disk,
+        Dictionary<string, DiskExtent[]> observed, bool requiresOverlayConfirmation, AggregateException failures)
+    {
+        Assignment = assignment;
+        Disk = disk;
+        this.observed = observed;
+        RequiresOverlayConfirmation = requiresOverlayConfirmation;
+        Failures = failures;
+    }
+
+    /// <summary>Gets the adapter device number of the original selection.</summary>
+    public uint DeviceNumber => Assignment.Reply.DeviceNumber;
+
+    internal AdapterAssignments.Assignment Assignment { get; }
+    internal RemovalDisk Disk { get; }
+    internal bool RequiresOverlayConfirmation { get; }
+    internal AggregateException Failures { get; }
+
+    internal void BeginAttempt(AdapterAssignments adapter)
+    {
+        if (!Assignment.BelongsTo(adapter))
+        {
+            throw new InvalidOperationException("The selected disk belongs to another adapter.");
+        }
+
+        if (Interlocked.Exchange(ref used, 1) != 0)
+        {
+            throw new InvalidOperationException("Volume discovery has already been resumed.");
+        }
+    }
+
+    internal void VerifyVolumes(IReadOnlyDictionary<string, DiskExtent[]> current)
+    {
+        if (current.Count == 0 || !DeviceRemoval.ContainsVolumes(current, observed))
+        {
+            throw new IOException($"Cannot confirm volume membership on device {DeviceNumber:X6}.");
+        }
+    }
+}
+
 /// <summary>Identifies the operation that blocked preparation for safe removal.</summary>
 public enum DeviceRemovalRetryReason
 {
@@ -177,7 +246,7 @@ internal abstract class DeviceRemoval
     protected abstract DeviceProperties? Query(uint number);
     protected abstract RemovalDisk Inspect(uint number, out RemovalPath path, out RemovalState writeState);
     private RemovalDisk Inspect(uint number, out RemovalPath path) => Inspect(number, out path, out _);
-    protected abstract IReadOnlyDictionary<string, DiskExtent[]> Snapshot(RemovalDisk disk);
+    protected abstract IReadOnlyDictionary<string, DiskExtent[]> Snapshot(RemovalDisk disk, CancellationToken token);
     protected abstract SafeFileHandle OpenVolume(string name, FileAccess access);
     protected abstract DiskExtent[] Extents(SafeFileHandle volume);
     protected abstract RemovalState State(SafeFileHandle volume, bool fileSystem);
@@ -296,9 +365,10 @@ internal abstract class DeviceRemoval
         => expected.All(pair => current.TryGetValue(pair.Key, out var extents) && pair.Value.SequenceEqual(extents));
 
     private static Dictionary<string, DiskExtent[]> ValidateVolumes(RemovalDisk disk,
-                                                                    IReadOnlyDictionary<string, DiskExtent[]> snapshot)
+                                                                    IReadOnlyDictionary<string, DiskExtent[]> snapshot,
+                                                                    Dictionary<string, DiskExtent[]>? names = null)
     {
-        var names = new Dictionary<string, DiskExtent[]>(StringComparer.OrdinalIgnoreCase);
+        names ??= new(StringComparer.OrdinalIgnoreCase);
         foreach (var entry in snapshot)
         {
             var name = entry.Key.TrimEnd('\\');
@@ -320,11 +390,12 @@ internal abstract class DeviceRemoval
         return names;
     }
 
-    private Dictionary<string, DiskExtent[]> ReadVolumes(RemovalDisk disk, AdapterAssignments.Assignment? assignment = null)
+    private Dictionary<string, DiskExtent[]> ReadVolumes(RemovalDisk disk, AdapterAssignments.Assignment? assignment = null,
+                                                         bool allowDiscoveryRetry = false, CancellationToken token = default)
     {
         try
         {
-            return ValidateVolumes(disk, Snapshot(disk));
+            return ValidateVolumes(disk, Snapshot(disk, token));
         }
         catch (IOException first) when (assignment is not null && !string.IsNullOrWhiteSpace(disk.Serial)
             && first is ChildNotPresentException or NativeFileIO.VolumeNotPresentException
@@ -335,24 +406,60 @@ internal abstract class DeviceRemoval
             Trace.WriteLine($"Repeating volume discovery for device {disk.Address.DWordDeviceNumber:X6}. {first}");
             try
             {
-                var observed = first is NativeFileIO.VolumeNotPresentException volume
-                    ? ValidateVolumes(disk, volume.Observed) : null;
-                _ = VerifyDisk(assignment, disk);
-                var current = ValidateVolumes(disk, Snapshot(disk));
-                _ = VerifyDisk(assignment, disk);
-                if ((current.Count == 0) || (observed is not null && !ContainsVolumes(current, observed)))
-                {
-                    throw new IOException("Cannot confirm volume membership after incomplete discovery.");
-                }
-
-                return current;
+                return RepeatDiscovery(assignment, disk, first, allowDiscoveryRetry, token);
             }
-            catch (Exception failure) when (failure is not OperationCanceledException)
+            catch (Exception failure) when (failure is not (OperationCanceledException or DeviceRemovalDiscoveryException))
             {
                 throw new IOException($"Cannot rediscover volumes on device {disk.Address.DWordDeviceNumber:X6}.",
                                       new AggregateException(first, failure));
             }
         }
+    }
+
+    private Dictionary<string, DiskExtent[]> RepeatDiscovery(AdapterAssignments.Assignment assignment, RemovalDisk disk,
+                                                             IOException first, bool allowDiscoveryRetry, CancellationToken token)
+    {
+        var observed = first is NativeFileIO.VolumeNotPresentException volume
+            ? ValidateVolumes(disk, volume.Observed) : null;
+        _ = VerifyDisk(assignment, disk);
+        IReadOnlyDictionary<string, DiskExtent[]> snapshot;
+        try
+        {
+            snapshot = Snapshot(disk, token);
+        }
+        catch (NativeFileIO.VolumeNotPresentException second) when (observed is not null && second.RepeatsExtentFailure(first))
+        {
+            Trace.WriteLine($"Repeated failure reading volume {second.VolumeId:B} extents for device {disk.Address.DWordDeviceNumber:X6}.");
+            if (!allowDiscoveryRetry || second.VolumeId is not { } id)
+            {
+                throw;
+            }
+
+            // Each incomplete scan can have seen a different prefix of the target's volumes.
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                _ = ValidateVolumes(disk, second.Observed, observed);
+                _ = VerifyDisk(assignment, disk);
+            }
+            catch (Exception error) when (error is not OperationCanceledException)
+            {
+                throw new AggregateException(second, error);
+            }
+
+            token.ThrowIfCancellationRequested();
+            throw new DeviceRemovalDiscoveryException(id, new(assignment, disk, observed, OverlayTransport is not null,
+                                                               new AggregateException(first, second)));
+        }
+
+        var current = ValidateVolumes(disk, snapshot);
+        _ = VerifyDisk(assignment, disk);
+        if ((current.Count == 0) || (observed is not null && !ContainsVolumes(current, observed)))
+        {
+            throw new IOException("Cannot confirm volume membership after incomplete discovery.");
+        }
+
+        return current;
     }
 
     private void RecheckBeforeLock(AdapterAssignments.Assignment assignment, RemovalDisk disk, RemovalPath original,
@@ -381,7 +488,9 @@ internal abstract class DeviceRemoval
     }
 
     internal PreparedVolumes AcquireVolumes(AdapterAssignments.Assignment assignment, RemovalDisk disk,
-                                            Func<RemovalPath> verify, DeviceRemovalTarget? retry = null)
+                                            Func<RemovalPath> verify, DeviceRemovalTarget? retry = null,
+                                            bool allowDiscoveryRetry = false, CancellationToken token = default,
+                                            Dictionary<string, DiskExtent[]>? resumed = null)
     {
         var original = verify();
         var prepared = new PreparedVolumes();
@@ -392,7 +501,8 @@ internal abstract class DeviceRemoval
 
         try
         {
-            var names = ReadVolumes(disk, assignment);
+            var names = resumed ?? ReadVolumes(disk, assignment, allowDiscoveryRetry, token);
+            token.ThrowIfCancellationRequested();
             retry?.VerifyVolumes(names);
 
             void VerifyBeforeLock(RemovalPath beforeFlush, SafeFileHandle handle, DiskExtent[] extents)
@@ -532,12 +642,12 @@ internal abstract class DeviceRemoval
         return assignment is null && OverlayTransport is not null ? throw MissingTarget(number) : assignment;
     }
 
-    internal void RemoveDeviceSafe(uint number, CancellationToken token = default)
+    internal void RemoveDeviceSafe(uint number, CancellationToken token = default, bool allowDiscoveryRetry = false)
     {
         token.ThrowIfCancellationRequested();
         if (CaptureForRemoval(number) is { } assignment)
         {
-            RemoveAssigned(assignment, safe: true, token);
+            RemoveAssigned(assignment, safe: true, token, allowDiscoveryRetry);
         }
     }
 
@@ -644,7 +754,8 @@ internal abstract class DeviceRemoval
         return DeviceRollbackResult.Removed;
     }
 
-    internal void RemoveAssigned(AdapterAssignments.Assignment assignment, bool safe, CancellationToken token = default)
+    internal void RemoveAssigned(AdapterAssignments.Assignment assignment, bool safe, CancellationToken token = default,
+                                 bool allowDiscoveryRetry = false)
     {
         if (!safe)
         {
@@ -652,7 +763,8 @@ internal abstract class DeviceRemoval
         }
         else if (assignment.IsCurrent(Query))
         {
-            RemoveSafely(assignment, Inspect(assignment.Reply.DeviceNumber, out _), token: token);
+            RemoveSafely(assignment, Inspect(assignment.Reply.DeviceNumber, out _), token: token,
+                         allowDiscoveryRetry: allowDiscoveryRetry);
         }
         else if (OverlayTransport is not null && assignment.Reply.Flags.HasFlag(DeviceFlags.WriteOverlay))
         {
@@ -674,6 +786,40 @@ internal abstract class DeviceRemoval
         }
 
         return (path, writeState);
+    }
+
+    internal void ResumeDeviceRemoval(DeviceRemovalDiscoveryTarget target, CancellationToken token = default)
+    {
+        if (target is null)
+        {
+            throw new ArgumentNullException(nameof(target));
+        }
+
+        target.BeginAttempt(Assignments);
+        Dictionary<string, DiskExtent[]> current;
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            if (target.RequiresOverlayConfirmation && OverlayTransport is null)
+            {
+                throw new InvalidOperationException("The original safe attempt requires overlay confirmation.");
+            }
+
+            _ = VerifyDisk(target.Assignment, target.Disk);
+            // No assignment argument here. Resume gets exactly one complete scan.
+            current = ReadVolumes(target.Disk, token: token);
+            _ = VerifyDisk(target.Assignment, target.Disk);
+            target.VerifyVolumes(current);
+            token.ThrowIfCancellationRequested();
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            throw new IOException($"Cannot resume volume discovery on device {target.DeviceNumber:X6}.",
+                                  new AggregateException(target.Failures.InnerExceptions.Append(error)));
+        }
+
+        // From here on normal preparation, lock retry and overlay errors must remain directly visible.
+        RemoveSafely(target.Assignment, target.Disk, token: token, resumed: current);
     }
 
     internal void RetryDeviceRemoval(DeviceRemovalTarget target, bool force)
@@ -704,7 +850,8 @@ internal abstract class DeviceRemoval
     }
 
     private void RemoveSafely(AdapterAssignments.Assignment assignment, RemovalDisk disk, DeviceRemovalTarget? retry = null,
-                              CancellationToken token = default)
+                              CancellationToken token = default, bool allowDiscoveryRetry = false,
+                              Dictionary<string, DiskExtent[]>? resumed = null)
     {
         token.ThrowIfCancellationRequested();
         (RemovalPath Path, RemovalState WriteState) inspection = default;
@@ -725,7 +872,8 @@ internal abstract class DeviceRemoval
             return inspection.Path;
         }
 
-        var prepared = AcquireVolumes(assignment, disk, () => Verify(), retry);
+        var discoveryToken = allowDiscoveryRetry || resumed is not null ? token : default;
+        var prepared = AcquireVolumes(assignment, disk, () => Verify(), retry, allowDiscoveryRetry, discoveryToken, resumed);
         var offlineCount = 0;
         OverlayRemovalOperation? overlay = null;
         try

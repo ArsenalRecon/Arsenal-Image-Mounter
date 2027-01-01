@@ -688,6 +688,20 @@ public class ScsiAdapter : DeviceObject
     /// <exception cref="OverlayPersistenceException">A required overlay save or removal could not be confirmed.</exception>
     /// <exception cref="AggregateException">Multiple failures, rollback failures or failures during Remove All.</exception>
     public void RemoveDeviceSafe(uint deviceNumber, CancellationToken cancellationToken)
+        => RemoveDeviceSafe(deviceNumber, cancellationToken, allowDiscoveryRetry: false);
+
+    /// <summary>
+    /// Requests safe removal and optionally reports a resumable discovery failure for a single disk.
+    /// No delay is performed. Keep the selection and backing service alive until removal completes.
+    /// </summary>
+    /// <param name="deviceNumber">A virtual disk number or <see cref="AutoDeviceNumber"/> for all disks.</param>
+    /// <param name="cancellationToken">Requests cancellation between removal stages.</param>
+    /// <param name="allowDiscoveryRetry">Allow a single disk to return a discovery target. Ignored for Remove All.</param>
+    /// <exception cref="DeviceRemovalDiscoveryException">Two extent reads failed on the same volume before preparation.</exception>
+    /// <exception cref="DeviceRemovalPreparationException">Preparation stopped after establishing membership.</exception>
+    /// <exception cref="IOException">Identity, membership or safe removal could not be confirmed.</exception>
+    /// <exception cref="AggregateException">Multiple failures or a failure during Remove All.</exception>
+    public void RemoveDeviceSafe(uint deviceNumber, CancellationToken cancellationToken, bool allowDiscoveryRetry)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var removal = new Removal(this);
@@ -697,8 +711,21 @@ public class ScsiAdapter : DeviceObject
             return;
         }
 
-        removal.RemoveDeviceSafe(deviceNumber, cancellationToken);
+        removal.RemoveDeviceSafe(deviceNumber, cancellationToken, allowDiscoveryRetry);
     }
+
+    /// <summary>
+    /// Resumes safe removal with one fresh discovery scan. The caller controls timing and must
+    /// retain ownership of the original selection and its backing service throughout the wait.
+    /// </summary>
+    /// <param name="target">The single-use target from <see cref="DeviceRemovalDiscoveryException.Target"/>.</param>
+    /// <param name="cancellationToken">Requests cancellation during discovery or between removal stages.</param>
+    /// <exception cref="ArgumentNullException">The target is null.</exception>
+    /// <exception cref="InvalidOperationException">The target belongs to another adapter or was already used.</exception>
+    /// <exception cref="IOException">Discovery, verification or removal failed.</exception>
+    /// <exception cref="DeviceRemovalPreparationException">Only the new preparation target can be used to retry.</exception>
+    public void ResumeDeviceRemoval(DeviceRemovalDiscoveryTarget target, CancellationToken cancellationToken = default)
+        => new Removal(this).ResumeDeviceRemoval(target, cancellationToken);
 
     /// <summary>
     /// Makes one fresh attempt on the original assignment, disk and volumes after a preparation failure.
@@ -824,7 +851,7 @@ public class ScsiAdapter : DeviceObject
             return Identify(disk, number, out writeState);
         }
 
-        protected override IReadOnlyDictionary<string, DiskExtent[]> Snapshot(RemovalDisk disk)
+        protected override IReadOnlyDictionary<string, DiskExtent[]> Snapshot(RemovalDisk disk, CancellationToken token)
         {
             var number = disk.Address.DWordDeviceNumber;
             using var current = OpenRemovalDisk(number, out _);
@@ -833,7 +860,7 @@ public class ScsiAdapter : DeviceObject
                 throw new IOException($"Device {number:X6} changed before volume discovery.");
             }
 
-            return current.GetDiskVolumeSnapshot(default);
+            return current.GetDiskVolumeSnapshot(token);
         }
 
         protected override DiskExtent[] Extents(SafeFileHandle volume) => NativeFileIO.GetVerifiedVolumeExtents(volume);

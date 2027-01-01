@@ -454,6 +454,7 @@ public sealed class OverlayRemovalTests
     [InlineData("retry")]
     [InlineData("rollback")]
     [InlineData("all")]
+    [InlineData("resume")]
     public void SafePathsPrepareOnceAfterOfflineAndCommitOnce(string path)
     {
         using var driver = new Driver();
@@ -461,6 +462,11 @@ public sealed class OverlayRemovalTests
         devices.AddSecondVolume();
         switch (path)
         {
+            case "resume":
+                var discovery = RemovalTests.InterruptDiscovery(devices);
+                Assert.Empty(driver.Calls);
+                devices.ResumeDeviceRemoval(discovery.Target);
+                break;
             case "retry":
                 var retry = devices.BlockRemoval();
                 Assert.Empty(driver.Calls);
@@ -485,6 +491,22 @@ public sealed class OverlayRemovalTests
             devices.Calls.SkipWhile(call => call != "dismount A"));
         Assert.True(driver.Owner!.IsClosed);
         devices.AssertClosed();
+    }
+
+    [Fact]
+    public void DiscoveryCannotResumeWithoutTheOriginalOverlayConfirmation()
+    {
+        using var driver = new Driver();
+        var devices = SafeDisk(driver);
+        devices.AddSecondVolume();
+        var discovery = RemovalTests.InterruptDiscovery(devices);
+        devices.Transport = null;
+
+        var failure = Assert.Throws<IOException>(() => devices.ResumeDeviceRemoval(discovery.Target));
+        Assert.IsType<InvalidOperationException>(Assert.IsType<AggregateException>(failure.InnerException).InnerExceptions.Last());
+        Assert.Empty(driver.Calls);
+        Assert.Equal(["snapshot", "snapshot"], devices.Calls);
+        Assert.Empty(devices.Handles);
     }
 
     [Fact]

@@ -22,6 +22,19 @@ using Xunit;
 
 namespace Arsenal.ImageMounter.Tests;
 
+internal sealed class TestVolume(string name) : IDisposable
+{
+    internal string Name { get; } = name;
+    internal bool Closed { get; private set; }
+
+    public void Dispose() => Closed = true;
+
+    internal static IReadOnlyDictionary<string, DiskExtent[]> CollectDiskVolumes(uint diskNumber, IEnumerable<string> names,
+        Func<string, DiskExtent[]?> query, CancellationToken token)
+        => NativeFileIO.CollectDiskVolumes(diskNumber, names, static name => new TestVolume(name),
+                                           volume => query(volume.Name), token);
+}
+
 public sealed class AttachmentTests
 {
     [Theory]
@@ -98,8 +111,8 @@ public sealed class AttachmentTests
                 });
         }
 
-        var first = NativeFileIO.CollectDiskVolumes(2, ["floppy", "optical", "spanned"], Query, default);
-        var second = NativeFileIO.CollectDiskVolumes(2, ["spanned", "optical", "floppy"], Query, default);
+        var first = TestVolume.CollectDiskVolumes(2, ["floppy", "optical", "spanned"], Query, default);
+        var second = TestVolume.CollectDiskVolumes(2, ["spanned", "optical", "floppy"], Query, default);
         Assert.Same(extents, Assert.Single(first).Value);
         Assert.Same(extents, Assert.Single(second).Value);
         Assert.Equal(2, probes);
@@ -150,13 +163,13 @@ public sealed class AttachmentTests
         var extents = NativeFileIO.ParseVolumeExtents(reply);
         Assert.Throws<InvalidDataException>(() => NativeFileIO.ParseVolumeExtents(new byte[32]));
         Assert.Throws<InvalidDataException>(() => NativeFileIO.ParseVolumeExtents(new byte[9]));
-        var snapshot = NativeFileIO.CollectDiskVolumes(2, ["A", "a", "C"], name => name == "C" ? null : extents, default);
+        var snapshot = TestVolume.CollectDiskVolumes(2, ["A", "a", "C"], name => name == "C" ? null : extents, default);
         Assert.Equal(2, Assert.Single(snapshot).Value.Length);
-        Assert.Empty(NativeFileIO.CollectDiskVolumes(3, ["A"], _ => extents, default));
-        Assert.Throws<IOException>(() => NativeFileIO.CollectDiskVolumes(2, ["A", "B"],
+        Assert.Empty(TestVolume.CollectDiskVolumes(3, ["A"], _ => extents, default));
+        Assert.Throws<IOException>(() => TestVolume.CollectDiskVolumes(2, ["A", "B"],
             name => name == "B" ? throw new UnauthorizedAccessException() : extents, default));
-        Assert.Throws<IOException>(() => NativeFileIO.CollectDiskVolumes(2, ["A"], _ => [], default));
-        Assert.Throws<OperationCanceledException>(() => NativeFileIO.CollectDiskVolumes(2, [], _ => extents, new(true)));
+        Assert.Throws<IOException>(() => TestVolume.CollectDiskVolumes(2, ["A"], _ => [], default));
+        Assert.Throws<OperationCanceledException>(() => TestVolume.CollectDiskVolumes(2, [], _ => extents, new(true)));
     }
 
     [Theory]
