@@ -177,6 +177,23 @@ public sealed class VhdAccessTests : IDisposable
         Assert.Equal(Pattern(2), ReadStored(Path.Combine(directory, "image_aimdiff.vhd"), 2));
     }
 
+    /// <summary>
+    /// The warning is about differencing images from DiscUtils. These providers do not support write-overlay mode, but
+    /// they reject it after the place where the risk would be checked, and before any native library is needed.
+    /// </summary>
+    [Theory]
+    [InlineData(ProviderType.MultiPartRaw)]
+    [InlineData(ProviderType.LibAFF4)]
+    public void WriteOverlayDoesNotCheckDeadlockRiskForOtherProviders(ProviderType provider)
+    {
+        var path = Path.Combine(directory, "image.001");
+        var risk = false;
+
+        Assert.ThrowsAny<Exception>(() => GetService(path, VirtualDiskAccess.ReadWriteOverlay, provider, FakeMBR: false, Unexpected, () => risk = true));
+
+        Assert.False(risk);
+    }
+
     [Theory]
     [InlineData(".vhd", VirtualDiskAccess.ReadOnly)]
     [InlineData(".vhd", VirtualDiskAccess.ReadWriteOriginal)]

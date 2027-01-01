@@ -77,14 +77,19 @@ public static class DevioServiceFactory
         ReadWriteOriginal = 3,
 
         /// <summary>
-        /// The original image is opened read-only, and changes are stored in a differencing image by the DiscUtils library.
+        /// The provider stores changes separately from the original image. How this is done depends on the
+        /// <see cref="ProviderType"/>, and not all of them support it.
         /// </summary>
         /// <remarks>
-        /// This is not the write-temporary mode of the driver, see <see cref="DevioServiceBase.WriteOverlayImageName"/>. That
-        /// mode writes to the overlay file without the file cache. The library writes through the file cache, which is also
-        /// what write-original mode does when it causes the known system-wide deadlock on some versions of Windows. That has not
-        /// been seen with differencing images, but not been ruled out either. Consider <see cref="API.IsSingleThreadFileWriteCacheOS"/>
-        /// before disks are mounted in this mode.
+        /// <para>With <see cref="ProviderType.DiscUtils"/>, the original image is opened read-only and changes are stored in a
+        /// differencing image, see <see cref="UseExistingDifferencingDiskUserRequest"/>. The library writes to it through the
+        /// file cache, which is also what write-original mode does when it causes the known system-wide deadlock on some
+        /// versions of Windows. That has not been seen with differencing images, but not been ruled out either. Consider
+        /// <see cref="API.IsSingleThreadFileWriteCacheOS"/> before disks are mounted in this way.</para>
+        /// <para>With <see cref="ProviderType.LibEwf"/>, the libewf library handles the changes and does not use these
+        /// differencing images. Its caching has not been evaluated.</para>
+        /// <para>This is not the native write-temporary mode of the driver, which writes to its overlay file without the file
+        /// cache. See <see cref="DevioServiceBase.WriteOverlayImageName"/>.</para>
         /// </remarks>
         ReadWriteOverlay = 7,
 
@@ -631,7 +636,9 @@ public static class DevioServiceFactory
             }
         }
 
-        if (DiskAccess == VirtualDiskAccess.ReadWriteOverlay && writeCacheDeadlockRisk())
+        if (ProviderType == ProviderType.DiscUtils
+            && DiskAccess == VirtualDiskAccess.ReadWriteOverlay
+            && writeCacheDeadlockRisk())
         {
             Trace.WriteLine($"Warning: Changes to '{Imagefile}' go to a differencing image through the file cache. A system-wide write-cache deadlock is known to occur on this version of Windows when this is done in write-original mode, and it has not been ruled out for differencing images.");
         }
@@ -845,7 +852,8 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
                             DeleteDifferencingDisk(DifferencingPath);
                         }
 
-                        // This fails if someone else has created the file in the meantime.
+                        // This fails if someone else has created the file in the meantime, as long as it is opened by OpenDisk
+                        // and not by another OpeningFile subscriber.
                         diffDisk = ProviderStorage.OpenDisk(() => Disk.CreateDifferencingDisk(DifferencingPath));
 
                         Disk.Dispose();
@@ -1094,8 +1102,10 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
         /// image with the requested image as immediate parent. Set to false to delete the file and create a new one.
         /// </summary>
         /// <remarks>
-        /// The value is false until it is set, but this does not count as a decision. An existing file is only deleted
-        /// if a handler has set this property to false. Earlier versions also deleted it when no handler had set it.
+        /// <para>The value is false until it is set, but this does not count as a decision. An existing file is only deleted
+        /// if a handler has set this property to false. Earlier versions also deleted it when no handler had set it.</para>
+        /// <para>A file is only used if its parent is the requested image and the identifiers match. This does not show that
+        /// the contents of the parent are unchanged, see <see cref="UseExistingDifferencingDiskUserRequest"/>.</para>
         /// </remarks>
         public bool Response
         {
@@ -1114,7 +1124,12 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
     /// true. It can throw <see cref="OperationCanceledException"/> to cancel. The file is kept and the operation fails
     /// if there is no handler, or if no handler decides.
     /// </summary>
-    /// <remarks>With more than one handler, the last one that sets a value decides.</remarks>
+    /// <remarks>
+    /// <para>With more than one handler, the last one that sets a value decides.</para>
+    /// <para>A differencing image only has the changes. The original image, and any images that it depends on itself, must
+    /// stay unchanged for as long as the differencing image is needed. Otherwise the contents can be wrong without any
+    /// error, because changes to these images are only detected in some cases.</para>
+    /// </remarks>
     public static event EventHandler<PathRequestEventArgs>? UseExistingDifferencingDiskUserRequest;
 
     private static bool? UseExistingDifferencingDisk(ref string differencingPath)

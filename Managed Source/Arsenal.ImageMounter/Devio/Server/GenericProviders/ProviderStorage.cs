@@ -115,7 +115,8 @@ public sealed partial class ProviderStorage
 
     // DiscUtils uses a synchronous locator for the descriptor and its parents.
     // Observe the actual returned streams, never a second open of the display path.
-    // Files that DiscUtils creates must not exist before, and are deleted again after a failure.
+    // Files that are created here must not exist before, and are deleted again after a failure. Neither
+    // applies to a file that an earlier OpeningFile subscriber has opened. Such a stream is used as it is.
     internal static VirtualDisk OpenDisk(Func<VirtualDisk> open)
     {
         var owner = Thread.CurrentThread;
@@ -130,7 +131,7 @@ public sealed partial class ProviderStorage
 
             if (args.Result is null && args.FileMode == FileMode.Create)
             {
-                // Create would truncate a file that someone else has created in the meantime.
+                // DiscUtils uses Create, which would truncate a file that someone else has created in the meantime.
                 args.FileMode = FileMode.CreateNew;
                 args.Result = args.GetFileStream();
                 created.Add(((FileStream)args.Result).Name);
