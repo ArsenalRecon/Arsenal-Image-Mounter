@@ -9,6 +9,12 @@ Read [ARCHITECTURE.md](ARCHITECTURE.md), [BUILD.md](BUILD.md) and [CONTRIBUTING.
 - Use disposable images and isolated test VMs for driver work. Distinguish compilation, user-mode checks, driver runtime tests and release qualification; record actual results, skipped platforms and known limitations.
 - Follow the contribution and licensing requirements in [README.md](README.md) and [LICENSE.md](LICENSE.md). Do not change production signing, packaging, versioning, licensing or release procedures, or merge PRs, without explicit authorization.
 
+## Retired MountTool sample
+
+Keep [MountTool](Managed%20Source/ArsenalImageMounterMountTool) as a historical API example outside the managed solution and release packages. Skip routine modernization, feature requests and compatibility work for this sample. Report serious correctness or data-preservation issues and keep any fixes narrowly scoped.
+
+This retirement applies only to the sample. Continue reviewing the shared libraries, drivers and setup tools on their own merits. Keep [GUI Setup](Managed%20Source/ArsenalImageMounterGUISetup) buildable without the sample directory.
+
 ## Repository-specific analysis and review
 
 Before reporting a defect, proposing an optimization, or changing established behavior:

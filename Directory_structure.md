@@ -149,8 +149,10 @@ to use the API.
 Managed Source directory
 ========================
 
-Visual Studio 2022 solution with source projects for .NET API libraries,
-command line tools and some proof-on-concept graphical applications.
+The [managed solution](Managed%20Source/ArsenalImageMounter.slnx) includes
+the .NET API libraries, command line tools and driver setup applications.
+The retired [MountTool sample](Managed%20Source/ArsenalImageMounterMountTool)
+remains in the source tree for reference only.
 
 
 --------------------------
@@ -170,6 +172,6 @@ Windows 7.
 MountTool directory
 ===================
 
-Compiled exe file for the sample graphical under Managed Source directory.
-The application requires .NET Framework 4.8.
+Historical screenshots and a [retirement notice](MountTool/README.md).
+The repository no longer distributes the MountTool executable.
 

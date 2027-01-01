@@ -9,6 +9,7 @@ Imports Arsenal.ImageMounter.IO.Native
 Imports LTRData.Extensions.Formatting
 Imports Microsoft.Win32
 
+' Retired MountTool sample. See README.md in this directory before using this code.
 Public Module MainModule
 
     Friend UsingDebugConsole As Boolean

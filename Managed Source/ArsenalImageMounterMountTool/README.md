@@ -1,5 +1,10 @@
-Arsenal-Image-Mounter
-=====================
+# MountTool (retired)
+
+This Windows Forms sample illustrates how an early AIM client used the managed APIs. It is retained for reference only and is excluded from the managed solution and release packages. Its mount options and error handling may differ from current AIM behavior. Avoid using it with original evidence or other irreplaceable images.
+
+For current integration examples, see the [managed CLI](../ArsenalImageMounterService) and the [API tests](../TestProject). The [GUI driver installer](../ArsenalImageMounterGUISetup) remains part of the managed solution.
+
+## About Arsenal Image Mounter
 
 Arsenal Image Mounter mounts the contents of disk images as complete disks in Microsoft Windows. Arsenal Image Mounter includes a virtual SCSI adapter (via a unique Storport miniport driver) which allows users to benefit from disk-specific features in Windows like integration with Disk Manager, access to Volume Shadow Copies, and more. As far as Windows is concerned, the contents of disk images mounted by Arsenal Image Mounter are “real” SCSI disks.
 
