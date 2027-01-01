@@ -1,4 +1,4 @@
-# Miniport create notification tests
+# Miniport create and extend notification tests
 
 Run from the public repository root in an x64 Visual Studio 2022 developer
 PowerShell. Use SDK and WDK 10.0.22621.0 as for the overlay binding tests.
@@ -32,7 +32,7 @@ PnP timing.
 
 ## What to verify
 
-- Each build runs 36 cases. Combine both schedules and explicit plain or
+- Each build runs 36 create cases. Combine both schedules and explicit plain or
   automatically assigned overlay addresses with normal creation, four
   lifecycle interleavings and four failures. A successful create must cause
   a single bus change on the assigned path before completion. A failed
@@ -54,6 +54,12 @@ PnP timing.
   transfers request ownership on completion. Storport drains outstanding
   requests before [ScsiStopAdapter](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/storport/ne-storport-scsi_adapter_control_type).
   An independent scan and a simultaneous stop are still possible.
+- An extend request keeps its notification in the submitting thread. On
+  Storport the worker can complete the SRB first, both when the caller waits
+  below DISPATCH_LEVEL and when it cannot wait. Four Storport cases and two
+  SCSIport cases check that the notified path is the requested one even after
+  the port has invalidated the buffer. On `43fba0d8` the Storport build fails
+  with `Extend BusChangeDetected path=255 completed=1`.
 - For [SCSIport](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/srb/nf-srb-scsiportnotification)
   the worker queues the result. The test drives the same response drain
   used by StartIo and the timer. It must notify after releasing the queue
