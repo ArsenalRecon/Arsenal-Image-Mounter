@@ -82,9 +82,10 @@ public sealed class VhdAccessTests : IDisposable
 
     private static bool Unexpected() => throw new InvalidOperationException("This does not apply to the image.");
 
-    private static DevioServiceBase GetDiscUtilsService(string path, VirtualDiskAccess access, Func<bool> vhdAccessLoaded)
-        => GetService(path, access, ProviderType.DiscUtils, FakeMBR: false, vhdAccessLoaded, No);
+    private static DevioServiceBase GetDiscUtilsService(string path, VirtualDiskAccess access, Func<bool> vhdAccessLoaded, bool fakeMbr = false)
+        => GetService(path, access, ProviderType.DiscUtils, fakeMbr, vhdAccessLoaded, No);
 
+    /// <summary>These are standalone images. <see cref="DifferencingImageUsesParentWithoutDriver"/> covers real .avhd contents.</summary>
     [Theory]
     [InlineData(".vhd")]
     [InlineData(".avhd")]
@@ -266,6 +267,24 @@ public sealed class VhdAccessTests : IDisposable
         }
     }
 
+    /// <summary>The prefix is added in user mode, so this cannot use the driver.</summary>
+    [Fact]
+    public void FakeMbrKeepsSelectedProvider()
+    {
+        var path = CreateImage(".vhd");
+        var container = File.ReadAllBytes(path);
+
+        using (var contents = GetDiscUtilsService(path, VirtualDiskAccess.ReadOnly, Unexpected, fakeMbr: true))
+        {
+            Assert.IsType<DevioDrvService>(contents);
+            Assert.Equal(Pattern(1), ReadSector(contents.DevioProvider, DevioProviderWithFakeMBR.PrefixLength + SectorSize));
+        }
+
+        using var raw = GetService(path, VirtualDiskAccess.ReadOnly, ProviderType.None, FakeMBR: true, Unexpected, Unexpected);
+        Assert.IsType<DevioDrvService>(raw);
+        Assert.Equal(container.Skip(SectorSize).Take(SectorSize), ReadSector(raw.DevioProvider, DevioProviderWithFakeMBR.PrefixLength + SectorSize));
+    }
+
     [Theory]
     [InlineData(VirtualDiskAccess.ReadOnly)]
     [InlineData(VirtualDiskAccess.ReadWriteOriginal)]
@@ -276,6 +295,39 @@ public sealed class VhdAccessTests : IDisposable
         Assert.IsType<DevioDrvService>(service);
         Assert.Equal(Capacity, service.DevioProvider.Length);
         Assert.Equal(Pattern(1), ReadSector(service, 1));
+    }
+
+    [Theory]
+    [InlineData(VirtualDiskAccess.ReadOnly)]
+    [InlineData(VirtualDiskAccess.ReadWriteOriginal)]
+    public void DifferencingImageUsesParentWithoutDriver(VirtualDiskAccess access)
+    {
+        var parent = CreateImage(".vhd");
+        var child = Path.Combine(directory, "child.avhd");
+
+        using (var parentDisk = new DiscUtils.Vhd.Disk(parent, FileAccess.Read))
+        using (var childDisk = parentDisk.CreateDifferencingDisk(child))
+        {
+            WriteSector(childDisk, 2, 2);
+        }
+
+        var original = File.ReadAllBytes(parent);
+
+        using (var service = GetDiscUtilsService(child, access, No))
+        {
+            Assert.Equal(Capacity, service.DevioProvider.Length);
+            Assert.Equal(Pattern(1), ReadSector(service, 1));
+            Assert.Equal(Pattern(2), ReadSector(service, 2));
+
+            if (access == VirtualDiskAccess.ReadWriteOriginal)
+            {
+                WriteSector(service, 1, 3);
+                Assert.Equal(Pattern(3), ReadSector(service, 1));
+            }
+        }
+
+        Assert.Equal(Pattern((byte)(access == VirtualDiskAccess.ReadWriteOriginal ? 3 : 1)), ReadStored(child, 1));
+        Assert.Equal(original, File.ReadAllBytes(parent));
     }
 
     [Fact]
