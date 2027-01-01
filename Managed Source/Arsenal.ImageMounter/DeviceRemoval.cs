@@ -21,8 +21,10 @@ using System.Threading;
 namespace Arsenal.ImageMounter;
 
 /// <summary>
-/// Two initial scans failed reading the same volume's extents. No volume preparation
-/// or removal was submitted. The caller may resume discovery once after a delay.
+/// The repeated discovery scan could not read a volume's extents (Win32 433).
+/// The first scan failed either reading the same extents or opening a child device
+/// (Win32 55) before volume enumeration. No preparation or removal was submitted.
+/// The caller may resume discovery once after a delay.
 /// </summary>
 public sealed class DeviceRemovalDiscoveryException : IOException
 {
@@ -416,6 +418,29 @@ internal abstract class DeviceRemoval
         }
     }
 
+    // A child open fails before volume enumeration. Only the repeated scan can
+    // identify a volume in this case, and the child need not belong to it.
+    internal static bool IsRetryableDiscoveryPair(Exception first, Exception second)
+    {
+        if (second is not NativeFileIO.VolumeNotPresentException
+            {
+                Operation: NativeFileIO.VolumeDiscoveryOperation.ReadExtents,
+                VolumeId: not null,
+                InnerException: Win32Exception { NativeErrorCode: NativeConstants.ERROR_NO_SUCH_DEVICE }
+            } missing)
+        {
+            return false;
+        }
+
+        return first switch
+        {
+            NativeFileIO.RemovalChildOpenException child => child.OpenError == NativeConstants.ERROR_DEV_NOT_EXIST,
+            NativeFileIO.VolumeNotPresentException { InnerException: Win32Exception error } previous
+                => error.NativeErrorCode == NativeConstants.ERROR_NO_SUCH_DEVICE && missing.RepeatsExtentFailure(previous),
+            _ => false
+        };
+    }
+
     private Dictionary<string, DiskExtent[]> RepeatDiscovery(AdapterAssignments.Assignment assignment, RemovalDisk disk,
                                                              IOException first, bool allowDiscoveryRetry, CancellationToken token)
     {
@@ -427,19 +452,22 @@ internal abstract class DeviceRemoval
         {
             snapshot = Snapshot(disk, token);
         }
-        catch (NativeFileIO.VolumeNotPresentException second) when (observed is not null && second.RepeatsExtentFailure(first))
+        catch (NativeFileIO.VolumeNotPresentException second) when (IsRetryableDiscoveryPair(first, second))
         {
-            Trace.WriteLine($"Repeated failure reading volume {second.VolumeId:B} extents for device {disk.Address.DWordDeviceNumber:X6}.");
+            Trace.WriteLine(first is NativeFileIO.RemovalChildOpenException child
+                ? $"Opening child {child.Child} failed (55), then reading volume {second.VolumeId:B} "
+                    + $"extents failed (433) for device {disk.Address.DWordDeviceNumber:X6}."
+                : $"Repeated failure reading volume {second.VolumeId:B} extents for device {disk.Address.DWordDeviceNumber:X6}.");
             if (!allowDiscoveryRetry || second.VolumeId is not { } id)
             {
                 throw;
             }
 
-            // Each incomplete scan can have seen a different prefix of the target's volumes.
+            // Retain both partial scans. Only the second has observations after a child open failure.
             token.ThrowIfCancellationRequested();
             try
             {
-                _ = ValidateVolumes(disk, second.Observed, observed);
+                observed = ValidateVolumes(disk, second.Observed, observed);
                 _ = VerifyDisk(assignment, disk);
             }
             catch (Exception error) when (error is not OperationCanceledException)

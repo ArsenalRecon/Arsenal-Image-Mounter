@@ -697,7 +697,10 @@ public class ScsiAdapter : DeviceObject
     /// <param name="deviceNumber">A virtual disk number or <see cref="AutoDeviceNumber"/> for all disks.</param>
     /// <param name="cancellationToken">Requests cancellation between removal stages.</param>
     /// <param name="allowDiscoveryRetry">Allow a single disk to return a discovery target. Ignored for Remove All.</param>
-    /// <exception cref="DeviceRemovalDiscoveryException">Two extent reads failed on the same volume before preparation.</exception>
+    /// <exception cref="DeviceRemovalDiscoveryException">
+    /// An extent read failed after a child open failure or an earlier extent read failure on the same volume.
+    /// The caller opted in to resuming discovery before preparation.
+    /// </exception>
     /// <exception cref="DeviceRemovalPreparationException">Preparation stopped after establishing membership.</exception>
     /// <exception cref="IOException">Identity, membership or safe removal could not be confirmed.</exception>
     /// <exception cref="AggregateException">Multiple failures or a failure during Remove All.</exception>

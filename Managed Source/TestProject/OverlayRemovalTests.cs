@@ -455,6 +455,7 @@ public sealed class OverlayRemovalTests
     [InlineData("rollback")]
     [InlineData("all")]
     [InlineData("resume")]
+    [InlineData("mixed resume")]
     public void SafePathsPrepareOnceAfterOfflineAndCommitOnce(string path)
     {
         using var driver = new Driver();
@@ -463,7 +464,8 @@ public sealed class OverlayRemovalTests
         switch (path)
         {
             case "resume":
-                var discovery = RemovalTests.InterruptDiscovery(devices);
+            case "mixed resume":
+                var discovery = RemovalTests.InterruptDiscovery(devices, childOpen: path == "mixed resume");
                 Assert.Empty(driver.Calls);
                 devices.ResumeDeviceRemoval(discovery.Target);
                 break;
@@ -493,13 +495,15 @@ public sealed class OverlayRemovalTests
         devices.AssertClosed();
     }
 
-    [Fact]
-    public void DiscoveryCannotResumeWithoutTheOriginalOverlayConfirmation()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DiscoveryCannotResumeWithoutTheOriginalOverlayConfirmation(bool childOpen)
     {
         using var driver = new Driver();
         var devices = SafeDisk(driver);
         devices.AddSecondVolume();
-        var discovery = RemovalTests.InterruptDiscovery(devices);
+        var discovery = RemovalTests.InterruptDiscovery(devices, childOpen);
         devices.Transport = null;
 
         var failure = Assert.Throws<IOException>(() => devices.ResumeDeviceRemoval(discovery.Target));

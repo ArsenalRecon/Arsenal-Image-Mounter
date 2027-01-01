@@ -1308,6 +1308,92 @@ public sealed class RemovalTests
         Assert.Equal(observed, repeated.Observed["A"]);
     }
 
+    [Fact]
+    public void DiscoveryRetryRequiresDirectFailuresInOrder()
+    {
+        var devices = new Devices();
+        var open = new NativeFileIO.RemovalChildOpenException(12, new(NativeConstants.ERROR_DEV_NOT_EXIST));
+        var error = new Win32Exception(NativeConstants.ERROR_NO_SUCH_DEVICE);
+        var denied = new Win32Exception(NativeConstants.ERROR_ACCESS_DENIED);
+
+        NativeFileIO.VolumeNotPresentException Missing(string name)
+            => new(name, NativeFileIO.VolumeDiscoveryOperation.ReadExtents, error, devices.Volumes);
+
+        var read = Missing(DepartingVolume);
+        var volumeOpen = new NativeFileIO.VolumeNotPresentException(DepartingVolume,
+            NativeFileIO.VolumeDiscoveryOperation.Open, error, devices.Volumes);
+        var failedRead = new NativeFileIO.VolumeNotPresentException(DepartingVolume,
+            NativeFileIO.VolumeDiscoveryOperation.ReadExtents, denied, devices.Volumes);
+
+        Assert.True(DeviceRemoval.IsRetryableDiscoveryPair(open, read));
+        Assert.False(read.RepeatsExtentFailure(open));
+        Assert.True(DeviceRemoval.IsRetryableDiscoveryPair(read, Missing(DepartingVolume.TrimEnd('\\').ToUpperInvariant())));
+        Assert.False(DeviceRemoval.IsRetryableDiscoveryPair(read, Missing(@"\\?\Volume{35df0c71-45df-4ae7-b52c-9cbb330f56ef}")));
+        Assert.False(DeviceRemoval.IsRetryableDiscoveryPair(read, open));
+        Assert.False(DeviceRemoval.IsRetryableDiscoveryPair(open, open));
+        Assert.False(DeviceRemoval.IsRetryableDiscoveryPair(open, volumeOpen));
+        Assert.False(DeviceRemoval.IsRetryableDiscoveryPair(open, Missing("other")));
+        Assert.False(DeviceRemoval.IsRetryableDiscoveryPair(open, Missing($@"\\?\Volume{Guid.Empty:B}")));
+        Assert.False(DeviceRemoval.IsRetryableDiscoveryPair(new NativeFileIO.RemovalChildException(12, 0xD), read));
+        Assert.False(DeviceRemoval.IsRetryableDiscoveryPair(new NativeFileIO.RemovalChildException(12, new Win32Exception(55)), read));
+        Assert.False(DeviceRemoval.IsRetryableDiscoveryPair(new NativeFileIO.RemovalChildOpenException(12, error), read));
+        Assert.False(DeviceRemoval.IsRetryableDiscoveryPair(denied, read));
+        Assert.False(DeviceRemoval.IsRetryableDiscoveryPair(open, failedRead));
+        Assert.False(DeviceRemoval.IsRetryableDiscoveryPair(failedRead, read));
+        Assert.False(DeviceRemoval.IsRetryableDiscoveryPair(new IOException("Wrapped", open), read));
+        Assert.False(DeviceRemoval.IsRetryableDiscoveryPair(open, new IOException("Wrapped", read)));
+        Assert.False(DeviceRemoval.IsRetryableDiscoveryPair(new AggregateException(open), read));
+        Assert.False(DeviceRemoval.IsRetryableDiscoveryPair(open, new AggregateException(read)));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ChildOpenThenMissingExtentsStopsBeforePreparation(bool allowDiscoveryRetry)
+    {
+        var devices = new Devices();
+        var open = new Win32Exception(NativeConstants.ERROR_DEV_NOT_EXIST);
+        var read = new Win32Exception(NativeConstants.ERROR_NO_SUCH_DEVICE);
+        var volume = new TestVolume(DepartingVolume);
+        devices.Discover = () =>
+        {
+            if (devices.Calls.Count == 1)
+            {
+                _ = DeviceRemoval.ResolveDevicePath(7, [12u], child => QueryChild(child, 0, 0, open));
+            }
+
+            return NativeFileIO.CollectDiskVolumes(2, [DepartingVolume], _ => volume, _ => throw read, default);
+        };
+
+        IOException? error = null;
+        var log = CaptureTrace(() => error = Assert.ThrowsAny<IOException>(() =>
+            devices.RemoveDeviceSafe(7, allowDiscoveryRetry: allowDiscoveryRetry)));
+        if (allowDiscoveryRetry)
+        {
+            var discovery = Assert.IsType<DeviceRemovalDiscoveryException>(error);
+            Assert.Equal(7u, discovery.Target.DeviceNumber);
+            Assert.Equal(new Guid("35df0c71-45df-4ae7-b52c-9cbb330f56ee"), discovery.VolumeId);
+        }
+        else
+        {
+            Assert.IsType<IOException>(error);
+        }
+
+        Assert.Contains("Opening child 12 failed (55), then reading volume {35df0c71-45df-4ae7-b52c-9cbb330f56ee} "
+            + "extents failed (433) for device 000007.", log);
+        var causes = Assert.IsType<AggregateException>(error!.InnerException).InnerExceptions;
+        Assert.Equal(2, causes.Count);
+        var first = Assert.IsType<NativeFileIO.RemovalChildOpenException>(causes[0]);
+        Assert.Equal(12u, first.Child);
+        Assert.Same(open, first.InnerException);
+        var second = Assert.IsType<NativeFileIO.VolumeNotPresentException>(causes[1]);
+        Assert.Equal(NativeFileIO.VolumeDiscoveryOperation.ReadExtents, second.Operation);
+        Assert.Same(read, second.InnerException);
+        Assert.Equal(["snapshot", "snapshot"], devices.Calls);
+        Assert.True(volume.Closed);
+        Assert.Empty(devices.Handles);
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
@@ -1336,13 +1422,22 @@ public sealed class RemovalTests
         }
     }
 
-    internal static DeviceRemovalDiscoveryException InterruptDiscovery(Devices devices)
+    internal static DeviceRemovalDiscoveryException InterruptDiscovery(Devices devices, bool childOpen = false)
     {
         devices.Discover = () =>
         {
-            var name = devices.Calls.Count == 1 ? @"A\" : "B";
-            return TestVolume.CollectDiskVolumes(2, [name, DepartingVolume], path => path == name
-                ? devices.Volumes[path] : throw new Win32Exception(NativeConstants.ERROR_NO_SUCH_DEVICE), default);
+            if (childOpen && devices.Calls.Count == 1)
+            {
+                _ = DeviceRemoval.ResolveDevicePath(7, [12u], child => FailChild(child, ChildFailure.Open));
+            }
+
+            // The mixed case can only observe volumes in the second scan.
+            // For two extent failures, require the union of two distinct prefixes.
+            string[] names = childOpen
+                ? [.. devices.Volumes.Keys, DepartingVolume]
+                : [devices.Calls.Count == 1 ? @"A\" : "B", DepartingVolume];
+            return TestVolume.CollectDiskVolumes(2, names, path => path == DepartingVolume
+                ? throw new Win32Exception(NativeConstants.ERROR_NO_SUCH_DEVICE) : devices.Volumes[path], default);
         };
 
         var error = Assert.Throws<DeviceRemovalDiscoveryException>(() => devices.RemoveDeviceSafe(7, allowDiscoveryRetry: true));
@@ -1355,12 +1450,14 @@ public sealed class RemovalTests
         return error;
     }
 
-    [Fact]
-    public void DiscoveryResumesWithOneCompleteScanAndFreshHandles()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DiscoveryResumesWithOneCompleteScanAndFreshHandles(bool childOpen)
     {
         var devices = new Devices();
         devices.AddSecondVolume();
-        var error = InterruptDiscovery(devices);
+        var error = InterruptDiscovery(devices, childOpen);
         var other = new Devices();
         Assert.Throws<InvalidOperationException>(() => other.ResumeDeviceRemoval(error.Target));
         Assert.Empty(other.Calls);
@@ -1378,24 +1475,55 @@ public sealed class RemovalTests
     }
 
     [Theory]
-    [InlineData("persistent")]
-    [InlineData("empty")]
-    [InlineData("spanned")]
-    [InlineData("lost A")]
-    [InlineData("lost B")]
-    [InlineData("moved A")]
-    [InlineData("moved B")]
-    [InlineData("serial")]
-    [InlineData("generation")]
-    [InlineData("geometry")]
-    [InlineData("replaced during scan")]
-    [InlineData("cancel before")]
-    [InlineData("cancel during")]
-    public void UncertainResumeCannotPrepareOrIssueAnotherAttempt(string change)
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MixedDiscoveryWithoutPriorMatchesStillRequiresPositiveMembership(bool found)
+    {
+        var devices = new Devices();
+        devices.Volumes.Clear();
+        var error = InterruptDiscovery(devices, childOpen: true);
+        if (found)
+        {
+            // The previously unreadable volume can turn out to belong to the target.
+            devices.Volumes[DepartingVolume] = Extent();
+            devices.ResumeDeviceRemoval(error.Target);
+            var name = DepartingVolume.TrimEnd('\\');
+            Assert.Equal(["snapshot", "snapshot", "snapshot", $"probe {name}", $"state {name}", $"open {name}",
+                $"filesystem {name}", $"flush {name}", $"lock {name}", $"dismount {name}", $"offline {name}", "remove 7"],
+                devices.Calls);
+            devices.AssertClosed();
+        }
+        else
+        {
+            Assert.Throws<IOException>(() => devices.ResumeDeviceRemoval(error.Target));
+            Assert.Equal(["snapshot", "snapshot", "snapshot"], devices.Calls);
+            Assert.Empty(devices.Handles);
+        }
+
+        Assert.Throws<InvalidOperationException>(() => devices.ResumeDeviceRemoval(error.Target));
+    }
+
+    public static TheoryData<string, bool> UncertainResumes()
+    {
+        var data = new TheoryData<string, bool>();
+        string[] changes = ["persistent", "empty", "spanned", "lost A", "lost B", "moved A", "moved B",
+            "serial", "generation", "geometry", "replaced during scan", "cancel before", "cancel during"];
+        foreach (var change in changes)
+        {
+            data.Add(change, false);
+            data.Add(change, true);
+        }
+
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(UncertainResumes))]
+    public void UncertainResumeCannotPrepareOrIssueAnotherAttempt(string change, bool childOpen)
     {
         var devices = new Devices();
         devices.AddSecondVolume();
-        var original = InterruptDiscovery(devices);
+        var original = InterruptDiscovery(devices, childOpen);
         using var cancellation = new CancellationTokenSource();
         switch (change)
         {
@@ -1466,21 +1594,41 @@ public sealed class RemovalTests
     }
 
     [Theory]
-    [InlineData("conflict")]
-    [InlineData("spanned")]
-    [InlineData("generation")]
-    [InlineData("cancel")]
-    public void InvalidSecondObservationCannotOfferAContinuation(string condition)
+    [InlineData("conflict", false)]
+    [InlineData("spanned", false)]
+    [InlineData("generation", false)]
+    [InlineData("cancel", false)]
+    [InlineData("conflict", true)]
+    [InlineData("spanned", true)]
+    [InlineData("generation", true)]
+    [InlineData("cancel", true)]
+    [InlineData("serial", true)]
+    public void InvalidSecondObservationCannotOfferAContinuation(string condition, bool childOpen)
     {
         var devices = new Devices();
         using var cancellation = new CancellationTokenSource();
         devices.Discover = () =>
         {
+            if (childOpen && devices.Calls.Count == 1)
+            {
+                _ = DeviceRemoval.ResolveDevicePath(7, [12u], child => FailChild(child, ChildFailure.Open));
+            }
+
             var extents = Extent();
             if (devices.Calls.Count == 2)
             {
                 switch (condition)
                 {
+                    case "serial":
+                        devices.Identity = devices.Identity with { Serial = "other" };
+                        break;
+                    case "conflict" when childOpen:
+                        return TestVolume.CollectDiskVolumes(2, ["A", @"A\", DepartingVolume], name => name switch
+                        {
+                            "A" => Extent(),
+                            @"A\" => Extent(2, 16384),
+                            _ => throw new Win32Exception(NativeConstants.ERROR_NO_SUCH_DEVICE)
+                        }, default);
                     case "conflict":
                         extents = Extent(2, 16384);
                         break;
@@ -1509,6 +1657,11 @@ public sealed class RemovalTests
         {
             var causes = Assert.IsType<AggregateException>(Assert.IsType<IOException>(error).InnerException).Flatten();
             Assert.Equal(3, causes.InnerExceptions.Count);
+            if (childOpen)
+            {
+                AssertChildFailure(causes.InnerExceptions[0], ChildFailure.Open, 12);
+                Assert.IsType<NativeFileIO.VolumeNotPresentException>(causes.InnerExceptions[1]);
+            }
         }
 
         Assert.Equal(["snapshot", "snapshot"], devices.Calls);
@@ -1516,17 +1669,31 @@ public sealed class RemovalTests
     }
 
     [Theory]
-    [InlineData("legacy")]
-    [InlineData("rollback")]
-    [InlineData("all")]
-    [InlineData("retry")]
-    [InlineData("force")]
-    public void OtherRemovalPathsNeverReturnDiscoveryTargets(string path)
+    [InlineData("legacy", false)]
+    [InlineData("rollback", false)]
+    [InlineData("all", false)]
+    [InlineData("retry", false)]
+    [InlineData("force", false)]
+    [InlineData("legacy", true)]
+    [InlineData("rollback", true)]
+    [InlineData("all", true)]
+    [InlineData("retry", true)]
+    [InlineData("force", true)]
+    public void OtherRemovalPathsNeverReturnDiscoveryTargets(string path, bool childOpen)
     {
         var devices = new Devices();
         var target = path is "retry" or "force" ? devices.BlockRemoval() : null;
-        devices.Discover = () => TestVolume.CollectDiskVolumes(2, [DepartingVolume],
-            _ => throw new Win32Exception(NativeConstants.ERROR_NO_SUCH_DEVICE), default);
+        devices.Discover = () =>
+        {
+            if (childOpen && devices.Calls.Count == 1)
+            {
+                _ = DeviceRemoval.ResolveDevicePath(7, [12u], child => FailChild(child, ChildFailure.Open));
+            }
+
+            return TestVolume.CollectDiskVolumes(2, [DepartingVolume],
+                _ => throw new Win32Exception(NativeConstants.ERROR_NO_SUCH_DEVICE), default);
+        };
+
         var error = Record.Exception(() =>
         {
             switch (path)
@@ -2717,10 +2884,13 @@ public sealed class RemovalTests
         devices.AssertClosed();
     }
 
-    [Fact]
-    public void FinalMountCheckCanStopRemovalEvenWithoutEarlierLocks()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FinalMountCheckCanStopRemovalEvenWithoutEarlierLocks(bool resume)
     {
         var devices = new Devices();
+        var discovery = resume ? InterruptDiscovery(devices, childOpen: true) : null;
         devices.States["state A"] = RemovalState.Unmounted;
         var probes = 0;
         devices.OnOperation = action =>
@@ -2731,9 +2901,12 @@ public sealed class RemovalTests
             }
         };
 
-        var error = Assert.Throws<IOException>(() => devices.RemoveDeviceSafe(7));
+        var error = discovery is null
+            ? Assert.Throws<IOException>(() => devices.RemoveDeviceSafe(7))
+            : Assert.Throws<IOException>(() => devices.ResumeDeviceRemoval(discovery.Target));
         Assert.Contains("Volume A", error.Message);
-        Assert.Equal(["snapshot", "probe A", "state A", "probe A", "state A", "probe A", "state A"], devices.Calls);
+        Assert.Equal(["snapshot", "probe A", "state A", "probe A", "state A", "probe A", "state A"],
+                     devices.Calls.Skip(resume ? 2 : 0));
         devices.AssertClosed();
     }
 
