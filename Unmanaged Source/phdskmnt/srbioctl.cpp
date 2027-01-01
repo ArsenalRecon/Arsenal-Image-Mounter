@@ -359,8 +359,6 @@ __inout __deref PKIRQL      LowestAssumedIrql
 
     *pResult = ResultQueued;                          // Indicate queuing.
 
-    StoragePortNotification(BusChangeDetected, pHBAExt, new_device->Fields.DeviceNumber.PathId);
-
     KdPrint((__FUNCTION__ ": End: *Result=%i\n", *pResult));
 
     return;

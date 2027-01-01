@@ -708,6 +708,12 @@ ImScsiCreateLU(
         goto Done;
     }
 
+#ifdef USE_STORPORT
+    // Discovery can run immediately. Announce only after initialization,
+    // using the assigned path while the create SRB still belongs to us.
+    StoragePortNotification(BusChangeDetected, pHBAExt, new_device->Fields.DeviceNumber.PathId);
+#endif
+
 Done:
     new_device->SrbIoControl.ReturnCode = ntstatus;
 

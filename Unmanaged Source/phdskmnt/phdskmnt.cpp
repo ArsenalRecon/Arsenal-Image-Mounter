@@ -698,52 +698,7 @@ MpHwResetBus(
 #endif
 
 #ifdef USE_SCSIPORT
-LONG
-ImScsiCompletePendingSrbs(
-__in pHW_HBA_EXT pHBAExt,  // Adapter device-object extension from port driver.
-__inout __deref PKIRQL LowestAssumedIrql
-)
-{
-    pMP_WorkRtnParms pWkRtnParms;
-    LONG done = 0;
-
-    KdPrint2(("PhDskMnt::ImScsiCompletePendingSrbs start. pHBAExt = 0x%p\n", pHBAExt));
-
-    for (;;)
-    {
-        KLOCK_QUEUE_HANDLE lock_handle;
-        PLIST_ENTRY request;
-
-        ImScsiAcquireLock(&pMPDrvInfoGlobal->ResponseListLock,
-            &lock_handle, *LowestAssumedIrql);
-
-        request = RemoveHeadList(&pMPDrvInfoGlobal->ResponseList);
-        if (request == &pMPDrvInfoGlobal->ResponseList)
-        {
-            request = NULL;
-        }
-
-        ImScsiReleaseLock(&lock_handle, LowestAssumedIrql);
-
-        if (request == NULL)
-        {
-            LONG was_pending = InterlockedExchangeAdd((volatile LONG*)&pHBAExt->WorkItems, -done);
-            KdPrint2(("PhDskMnt::ImScsiCompletePendingSrbs finished.\n"));
-            return was_pending - done;
-        }
-
-        ++done;
-
-        pWkRtnParms = (pMP_WorkRtnParms)CONTAINING_RECORD(request, MP_WorkRtnParms, ResponseListEntry);
-
-        KdPrint2((__FUNCTION__ ": Completing pWkRtnParms = 0x%p, pSrb = 0x%p\n", pWkRtnParms, pWkRtnParms->pSrb));
-
-        ScsiPortNotification(RequestComplete, pWkRtnParms->pHBAExt, pWkRtnParms->pSrb);
-        ScsiPortNotification(NextRequest, pWkRtnParms->pHBAExt);
-
-        ExFreePoolWithTag(pWkRtnParms, MP_TAG_GENERAL);      // Free parm list.
-    }
-}
+#include "scsiportcompletion.inl"
 
 VOID
 MpHwTimer(
