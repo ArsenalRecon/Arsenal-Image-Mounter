@@ -8,6 +8,7 @@
 //  Questions, comments, or requests for clarification: http://ArsenalRecon.com/contact/
 
 using DiscUtils.Streams;
+using DiscUtils.Vmdk;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -65,13 +66,13 @@ public sealed class DifferencingImageTests : IDisposable
         => DifferencingDiskCreationError += creationError = (_, e) => action(e);
 
     /// <summary>Creates an image with a pattern in sector 1.</summary>
-    private string CreateImage(string name, byte value = 1)
+    private string CreateImage(string name, byte value = 1, DiskCreateType vmdkType = DiskCreateType.MonolithicSparse)
     {
         var path = Path.Combine(directory, name);
 
         if (Path.GetExtension(name) == ".vmdk")
         {
-            using var vmdk = DiscUtils.Vmdk.Disk.Initialize(path, Capacity, DiscUtils.Vmdk.DiskCreateType.MonolithicSparse);
+            using var vmdk = DiscUtils.Vmdk.Disk.Initialize(path, Capacity, vmdkType);
             vmdk.Content.Position = SectorSize;
             vmdk.Content.Write(Pattern(value), 0, SectorSize);
             return path;
@@ -377,18 +378,132 @@ public sealed class DifferencingImageTests : IDisposable
         Assert.All(bytes, file => Assert.Equal(file.Value, File.ReadAllBytes(file.Key)));
     }
 
-    [Fact]
-    public void HandlerCanReplaceExistingImage()
+    [Theory]
+    [InlineData(".vhd")]
+    [InlineData(".vhdx")]
+    [InlineData(".vmdk")]
+    public void HandlerCanReplaceExistingImage(string extension)
     {
-        CreateExisting();
+        var path = CreateImage("replaced" + extension);
+        var bytes = File.ReadAllBytes(path);
+        var existing = GetDifferencingPath(path);
+        Write(path, sector: 2, value: 2);
         OnExisting(e => e.Response = false);
+
+        Write(path, sector: 3, value: 3);
+
+        Assert.Equal([existing], requests);
+        Assert.Equal(Pattern(1), ReadSector(existing, 1));
+        Assert.Equal(Pattern(0), ReadSector(existing, 2));
+        Assert.Equal(Pattern(3), ReadSector(existing, 3));
+        Assert.Equal(bytes, File.ReadAllBytes(path));
+    }
+
+    /// <summary>A handler that returns without a decision does not authorize that the file is deleted.</summary>
+    [Theory]
+    [InlineData(".vhd")]
+    [InlineData(".vhdx")]
+    [InlineData(".vmdk")]
+    public void ExistingImageIsKeptWithoutDecision(string extension)
+    {
+        var path = CreateImage("undecided" + extension);
+        var existing = GetDifferencingPath(path);
+        Write(path, sector: 2, value: 2);
+        var bytes = File.ReadAllBytes(existing);
+        OnExisting(e => Assert.False(e.Response));
+
+        var ex = Assert.ThrowsAny<Exception>(() => GetProviderDiscUtils(path, VirtualDiskAccess.ReadWriteOverlay));
+
+        Assert.Contains(existing, Assert.IsType<IOException>(ex.InnerException).Message);
+        Assert.Equal([existing], requests);
+        Assert.Equal(bytes, File.ReadAllBytes(existing));
+        Assert.Equal(Pattern(2), ReadSector(existing, 2));
+        Assert.Equal(Pattern(1), ReadSector(path, 1));
+    }
+
+    /// <summary>A missing decision is an error that an application can handle by selecting another path.</summary>
+    [Fact]
+    public void CreationErrorHandlerCanSelectNewPathWithoutDecision()
+    {
+        var existing = CreateExisting();
+        var other = Path.Combine(directory, "other.vhd");
+        OnExisting(_ => { });
+        OnCreationError(e =>
+        {
+            e.Handled = e.Path != other;
+            e.Path = other;
+        });
 
         Write(image, sector: 3, value: 3);
 
         Assert.Equal([differencing], requests);
-        Assert.Equal(Pattern(0), ReadSector(differencing, 2));
+        Assert.Equal(existing, File.ReadAllBytes(differencing));
+        Assert.Equal(Pattern(3), ReadSector(other, 3));
+    }
+
+    /// <summary>A handler without a decision does not change one that another handler has made.</summary>
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public void HandlerWithoutDecisionKeepsOtherDecision(bool response, bool decidesFirst)
+    {
+        CreateExisting();
+        EventHandler<PathRequestEventArgs> undecided = (_, _) => { };
+
+        try
+        {
+            if (!decidesFirst)
+            {
+                UseExistingDifferencingDiskUserRequest += undecided;
+            }
+
+            OnExisting(e => e.Response = response);
+
+            if (decidesFirst)
+            {
+                UseExistingDifferencingDiskUserRequest += undecided;
+            }
+
+            Write(image, sector: 3, value: 3);
+        }
+        finally
+        {
+            UseExistingDifferencingDiskUserRequest -= undecided;
+        }
+
+        Assert.Equal(Pattern((byte)(response ? 2 : 0)), ReadSector(differencing, 2));
         Assert.Equal(Pattern(3), ReadSector(differencing, 3));
-        AssertOriginalUnchanged();
+    }
+
+    /// <summary>
+    /// A handler that selects the original image can neither reuse nor replace it. DiscUtils does not keep
+    /// the descriptor open when a VMDK image has separate data files.
+    /// </summary>
+    [Theory]
+    [InlineData(".vhd", false)]
+    [InlineData(".vhdx", false)]
+    [InlineData(".vmdk", false)]
+    [InlineData(".vmdk", false, DiskCreateType.Vmfs)]
+    [InlineData(".vhd", true)]
+    [InlineData(".vhdx", true)]
+    [InlineData(".vmdk", true)]
+    [InlineData(".vmdk", true, DiskCreateType.Vmfs)]
+    public void HandlerCannotSelectOriginalImage(string extension, bool response, DiskCreateType vmdkType = DiskCreateType.MonolithicSparse)
+    {
+        var path = CreateImage("original" + extension, vmdkType: vmdkType);
+        Write(path, sector: 2, value: 2);
+        var bytes = File.ReadAllBytes(path);
+        OnExisting(e =>
+        {
+            e.Path = path;
+            e.Response = response;
+        });
+
+        Assert.ThrowsAny<Exception>(() => GetProviderDiscUtils(path, VirtualDiskAccess.ReadWriteOverlay));
+
+        Assert.Equal(bytes, File.ReadAllBytes(path));
     }
 
     [Fact]
@@ -405,21 +520,26 @@ public sealed class DifferencingImageTests : IDisposable
         Assert.Equal(Pattern(3), ReadSector(other, 3));
     }
 
-    /// <summary>A decision about one file must not delete another.</summary>
-    [Fact]
-    public void HandlerIsAskedAboutEachExistingPath()
+    /// <summary>A decision to replace one file must not delete another.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void HandlerIsAskedAboutEachExistingPath(bool cancel)
     {
         var existing = CreateExisting();
         var other = Path.Combine(directory, "other.vhd");
         File.Copy(differencing, other);
         OnExisting(e =>
         {
-            if (e.Path == other)
+            if (e.Path != other)
+            {
+                e.Path = other;
+                e.Response = false;
+            }
+            else if (cancel)
             {
                 throw new OperationCanceledException();
             }
-
-            e.Path = other;
         });
 
         Assert.ThrowsAny<Exception>(() => GetProviderDiscUtils(image, VirtualDiskAccess.ReadWriteOverlay));
@@ -446,6 +566,19 @@ public sealed class DifferencingImageTests : IDisposable
 
         // Nothing holds the image after a failure.
         File.Move(image, image + ".moved");
+    }
+
+    [Fact]
+    public void CreationErrorHandlerCanCancel()
+    {
+        var existing = CreateExisting();
+        OnCreationError(_ => throw new OperationCanceledException());
+
+        var ex = Assert.ThrowsAny<Exception>(() => GetProviderDiscUtils(image, VirtualDiskAccess.ReadWriteOverlay));
+
+        Assert.IsType<OperationCanceledException>(ex.InnerException);
+        Assert.Equal(existing, File.ReadAllBytes(differencing));
+        AssertOriginalUnchanged();
     }
 
     /// <summary>VDI images have no differencing format. The failed attempt must not leave a file that blocks the next one.</summary>
