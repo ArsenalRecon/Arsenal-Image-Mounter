@@ -571,6 +571,10 @@ public static class DevioServiceFactory
     /// <param name="FakeMBR">Controls whether to emulate a complete disk by building a fake MBR </param>
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public static DevioServiceBase GetService(string Imagefile, VirtualDiskAccess DiskAccess, ProviderType ProviderType, bool FakeMBR)
+        => GetService(Imagefile, DiskAccess, ProviderType, FakeMBR, IsVhdAccessLoaded);
+
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    internal static DevioServiceBase GetService(string Imagefile, VirtualDiskAccess DiskAccess, ProviderType ProviderType, bool FakeMBR, Func<bool> vhdAccessLoaded)
     {
         if (ProviderType == ProviderType.None && !FakeMBR)
         {
@@ -579,8 +583,8 @@ public static class DevioServiceFactory
         else if (ProviderType == ProviderType.DiscUtils
             && !FakeMBR
             && DiskAccess is VirtualDiskAccess.ReadOnly or VirtualDiskAccess.ReadWriteOriginal or VirtualDiskAccess.ReadWriteOverlay
-            && (Imagefile.EndsWith(".vhd", StringComparison.OrdinalIgnoreCase)
-            || Imagefile.EndsWith(".avhd", StringComparison.OrdinalIgnoreCase)))
+            && IsClassicVhd(Imagefile)
+            && vhdAccessLoaded())
         {
             return new DevioNoneService($@"\\?\vhdaccess{NativeFileIO.GetNtPath(Imagefile)}", DiskAccess);
         }
@@ -610,20 +614,27 @@ public static class DevioServiceFactory
     /// <param name="ProviderType">One of known image libraries that can handle specified image file.</param>
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public static DevioServiceBase GetService(string Imagefile, FileAccess DiskAccess, ProviderType ProviderType)
+        => GetService(Imagefile, DiskAccess, ProviderType, IsVhdAccessLoaded);
+
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    internal static DevioServiceBase GetService(string Imagefile, FileAccess DiskAccess, ProviderType ProviderType, Func<bool> vhdAccessLoaded)
     {
         DevioServiceBase Service;
 
         switch (ProviderType)
         {
             case ProviderType.None:
-                if (Imagefile.EndsWith(".vhd", StringComparison.OrdinalIgnoreCase)
-                    || Imagefile.EndsWith(".avhd", StringComparison.OrdinalIgnoreCase))
+                if (!IsClassicVhd(Imagefile))
+                {
+                    Service = new DevioNoneService(Imagefile, DiskAccess);
+                }
+                else if (vhdAccessLoaded())
                 {
                     return new DevioNoneService($@"\\?\vhdaccess{NativeFileIO.GetNtPath(Imagefile)}", DiskAccess);
                 }
                 else
                 {
-                    Service = new DevioNoneService(Imagefile, DiskAccess);
+                    Service = new DevioDrvService(GetProvider(Imagefile, DiskAccess, ProviderType.DiscUtils), ownsProvider: true);
                 }
 
                 break;
@@ -641,6 +652,28 @@ public static class DevioServiceFactory
 
         return Service;
     }
+
+    /// <summary>
+    /// Checks whether the VhdAccess driver is running. Driver setup only includes it for some
+    /// Windows versions and architectures. Without it, VHD images need the user-mode provider.
+    /// </summary>
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    internal static bool IsVhdAccessLoaded()
+    {
+        // The driver creates this link when it starts. Looking it up does not open an image.
+        var loaded = NativeFileIO.QueryDosDevice("VhdAccess").Any();
+
+        if (!loaded)
+        {
+            Trace.WriteLine("VhdAccess driver is not loaded.");
+        }
+
+        return loaded;
+    }
+
+    private static bool IsClassicVhd(string imageFile)
+        => imageFile.EndsWith(".vhd", StringComparison.OrdinalIgnoreCase)
+        || imageFile.EndsWith(".avhd", StringComparison.OrdinalIgnoreCase);
 
     public static FileAccess GetDirectFileAccessFlags(VirtualDiskAccess DiskAccess) => ((int)DiskAccess & (int)~FileAccess.ReadWrite) != 0
         ? throw new ArgumentException($"Unsupported VirtualDiskAccess flags For direct file access: {DiskAccess}", nameof(DiskAccess))
