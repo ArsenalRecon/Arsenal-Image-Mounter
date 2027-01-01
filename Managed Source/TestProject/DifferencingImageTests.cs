@@ -7,6 +7,7 @@
 //  proprietary exceptions.
 //  Questions, comments, or requests for clarification: http://ArsenalRecon.com/contact/
 
+using DiscUtils.Setup;
 using DiscUtils.Streams;
 using DiscUtils.Vmdk;
 using System;
@@ -39,6 +40,7 @@ public sealed class DifferencingImageTests : IDisposable
     private readonly List<string?> requests = [];
     private EventHandler<PathRequestEventArgs>? request;
     private EventHandler<PathExceptionEventArgs>? creationError;
+    private EventHandler<FileOpenEventArgs>? opening;
 
     public DifferencingImageTests()
     {
@@ -52,6 +54,7 @@ public sealed class DifferencingImageTests : IDisposable
     {
         UseExistingDifferencingDiskUserRequest -= request;
         DifferencingDiskCreationError -= creationError;
+        SetupHelper.OpeningFile -= opening;
         Directory.Delete(directory, recursive: true);
     }
 
@@ -64,6 +67,16 @@ public sealed class DifferencingImageTests : IDisposable
 
     private void OnCreationError(Action<PathExceptionEventArgs> action)
         => DifferencingDiskCreationError += creationError = (_, e) => action(e);
+
+    /// <summary>Simulates another program that does something just before DiscUtils opens or creates a file.</summary>
+    private void BeforeOpen(string name, Action action)
+        => SetupHelper.OpeningFile += opening = (_, e) =>
+        {
+            if (e.FileName == name)
+            {
+                action();
+            }
+        };
 
     /// <summary>Creates an image with a pattern in sector 1.</summary>
     private string CreateImage(string name, byte value = 1, DiskCreateType vmdkType = DiskCreateType.MonolithicSparse)
@@ -152,9 +165,11 @@ public sealed class DifferencingImageTests : IDisposable
     [Theory]
     [InlineData(".vhd")]
     [InlineData(".vhdx")]
-    public void NewImageStoresChanges(string extension)
+    [InlineData(".vmdk")]
+    [InlineData(".vmdk", DiskCreateType.Vmfs)]
+    public void NewImageStoresChanges(string extension, DiskCreateType vmdkType = DiskCreateType.MonolithicSparse)
     {
-        var path = CreateImage("new" + extension);
+        var path = CreateImage("new" + extension, vmdkType: vmdkType);
         var bytes = File.ReadAllBytes(path);
         OnExisting(_ => { });
 
@@ -193,9 +208,10 @@ public sealed class DifferencingImageTests : IDisposable
     [InlineData(".vhd")]
     [InlineData(".vhdx")]
     [InlineData(".vmdk")]
-    public void HandlerCanReuseExistingImage(string extension)
+    [InlineData(".vmdk", DiskCreateType.Vmfs)]
+    public void HandlerCanReuseExistingImage(string extension, DiskCreateType vmdkType = DiskCreateType.MonolithicSparse)
     {
-        var path = CreateImage("reused" + extension);
+        var path = CreateImage("reused" + extension, vmdkType: vmdkType);
         var bytes = File.ReadAllBytes(path);
         var existing = GetDifferencingPath(path);
         Write(path, sector: 2, value: 2);
@@ -382,9 +398,10 @@ public sealed class DifferencingImageTests : IDisposable
     [InlineData(".vhd")]
     [InlineData(".vhdx")]
     [InlineData(".vmdk")]
-    public void HandlerCanReplaceExistingImage(string extension)
+    [InlineData(".vmdk", DiskCreateType.Vmfs)]
+    public void HandlerCanReplaceExistingImage(string extension, DiskCreateType vmdkType = DiskCreateType.MonolithicSparse)
     {
-        var path = CreateImage("replaced" + extension);
+        var path = CreateImage("replaced" + extension, vmdkType: vmdkType);
         var bytes = File.ReadAllBytes(path);
         var existing = GetDifferencingPath(path);
         Write(path, sector: 2, value: 2);
@@ -592,6 +609,80 @@ public sealed class DifferencingImageTests : IDisposable
 
         Assert.False(File.Exists(Path.Combine(directory, "image_aimdiff.vdi")));
         Assert.Equal(bytes, File.ReadAllBytes(path));
+    }
+
+    /// <summary>Another program can create the file after it has been verified that it does not exist.</summary>
+    [Theory]
+    [InlineData(".vhd")]
+    [InlineData(".vhdx")]
+    [InlineData(".vmdk")]
+    public void FileCreatedByOthersIsKept(string extension)
+    {
+        var path = CreateImage("raced" + extension);
+        var created = GetDifferencingPath(path);
+        BeforeOpen(Path.GetFileName(created), () => File.WriteAllText(created, "sentinel"));
+
+        Assert.ThrowsAny<Exception>(() => GetProviderDiscUtils(path, VirtualDiskAccess.ReadWriteOverlay));
+
+        Assert.Equal("sentinel", File.ReadAllText(created));
+    }
+
+    /// <summary>An existing data file must neither be truncated nor deleted when the descriptor is missing.</summary>
+    [Fact]
+    public void ExistingDataFileIsKept()
+    {
+        var path = CreateImage("esx.vmdk", vmdkType: DiskCreateType.Vmfs);
+        var data = Path.Combine(directory, "esx_aimdiff-delta.vmdk");
+        File.WriteAllText(data, "sentinel");
+
+        var ex = Assert.ThrowsAny<Exception>(() => GetProviderDiscUtils(path, VirtualDiskAccess.ReadWriteOverlay));
+
+        Assert.Contains(data, Assert.IsType<IOException>(ex.InnerException).Message);
+        Assert.Equal("sentinel", File.ReadAllText(data));
+        Assert.False(File.Exists(GetDifferencingPath(path)));
+    }
+
+    /// <summary>A decision to replace an image does not include a file that it does not use.</summary>
+    [Fact]
+    public void UnusedDataFileIsKeptWhenImageIsReplaced()
+    {
+        var path = CreateImage("single.vmdk");
+        var data = Path.Combine(directory, "single_aimdiff-delta.vmdk");
+        Write(path, sector: 2, value: 2);
+        File.WriteAllText(data, "sentinel");
+        OnExisting(e => e.Response = false);
+
+        Write(path, sector: 3, value: 3);
+
+        Assert.Equal(Pattern(0), ReadSector(GetDifferencingPath(path), 2));
+        Assert.Equal("sentinel", File.ReadAllText(data));
+    }
+
+    /// <summary>
+    /// A failure after the first of two files has been created. Only that file is deleted, and the original error
+    /// is reported also when that is not possible.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FailedCreationOnlyDeletesOwnFiles(bool locked)
+    {
+        var path = CreateImage("esx.vmdk", vmdkType: DiskCreateType.Vmfs);
+        var descriptor = GetDifferencingPath(path);
+        var data = Path.Combine(directory, "esx_aimdiff-delta.vmdk");
+        FileStream? reader = null;
+        BeforeOpen(Path.GetFileName(descriptor), () =>
+        {
+            File.WriteAllText(descriptor, "sentinel");
+            reader = locked ? new FileStream(data, FileMode.Open, FileAccess.Read, FileShare.Read) : null;
+        });
+
+        var ex = Assert.ThrowsAny<Exception>(() => GetProviderDiscUtils(path, VirtualDiskAccess.ReadWriteOverlay));
+        reader?.Dispose();
+
+        Assert.Contains(descriptor, Assert.IsType<IOException>(ex.InnerException).Message);
+        Assert.Equal("sentinel", File.ReadAllText(descriptor));
+        Assert.Equal(locked, File.Exists(data));
     }
 
     /// <summary>The creation error event lets an application select another file without deleting anything.</summary>

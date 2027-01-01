@@ -17,6 +17,7 @@ using Microsoft.Win32.SafeHandles;
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
@@ -114,17 +115,29 @@ public sealed partial class ProviderStorage
 
     // DiscUtils uses a synchronous locator for the descriptor and its parents.
     // Observe the actual returned streams, never a second open of the display path.
+    // Files that DiscUtils creates must not exist before, and are deleted again after a failure.
     internal static VirtualDisk OpenDisk(Func<VirtualDisk> open)
     {
         var owner = Thread.CurrentThread;
         var streams = new List<Stream>();
+        var created = new List<string>();
         void Observe(object? sender, FileOpenEventArgs args)
         {
-            if (owner == Thread.CurrentThread)
+            if (owner != Thread.CurrentThread)
             {
-                args.Result ??= args.GetFileStream();
-                streams.Add(args.Result);
+                return;
             }
+
+            if (args.Result is null && args.FileMode == FileMode.Create)
+            {
+                // Create would truncate a file that someone else has created in the meantime.
+                args.FileMode = FileMode.CreateNew;
+                args.Result = args.GetFileStream();
+                created.Add(((FileStream)args.Result).Name);
+            }
+
+            args.Result ??= args.GetFileStream();
+            streams.Add(args.Result);
         }
 
         SetupHelper.OpeningFile += Observe;
@@ -145,12 +158,26 @@ public sealed partial class ProviderStorage
         catch
         {
             // DiscUtils does not close files that it has already opened when it cannot open the parent.
-            streams.ForEach(stream => stream.Dispose());
+            streams.ForEach(stream => CleanUp(stream.Dispose));
+            created.ForEach(path => CleanUp(() => File.Delete(path)));
             throw;
         }
         finally
         {
             SetupHelper.OpeningFile -= Observe;
+        }
+    }
+
+    /// <summary>An error here must not hide the one that made it necessary to clean up.</summary>
+    private static void CleanUp(Action action)
+    {
+        try
+        {
+            action();
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"Error when cleaning up after failure to open virtual disk: {ex.Message}");
         }
     }
 

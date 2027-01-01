@@ -11,6 +11,7 @@ using Arsenal.ImageMounter.Devio.Server.GenericProviders;
 using Arsenal.ImageMounter.Devio.Server.Services;
 using DiscUtils.Streams;
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using Xunit;
@@ -137,7 +138,7 @@ public sealed class VhdAccessTests : IDisposable
         var path = CreateImage(extension);
         var original = File.ReadAllBytes(path);
 
-        using (var service = GetService(path, VirtualDiskAccess.ReadWriteOverlay, ProviderType.DiscUtils, FakeMBR: false, Unexpected, Unexpected))
+        using (var service = GetService(path, VirtualDiskAccess.ReadWriteOverlay, ProviderType.DiscUtils, FakeMBR: false, Unexpected, No))
         {
             Assert.IsType<DevioDrvService>(service);
             Assert.Equal(Capacity, service.DevioProvider.Length);
@@ -148,6 +149,32 @@ public sealed class VhdAccessTests : IDisposable
         Assert.Equal(original, File.ReadAllBytes(path));
         Assert.Equal(Pattern(1), ReadStored(differencing, 1));
         Assert.Equal(Pattern(2), ReadStored(differencing, 2));
+    }
+
+    /// <summary>Write-overlay mode works in the same way on all systems, but leaves a warning on those with a known risk.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WriteOverlayWarnsAboutDeadlockRisk(bool risk)
+    {
+        var path = CreateImage(".vhd");
+        using var output = new StringWriter();
+        using var listener = new TextWriterTraceListener(output);
+        Trace.Listeners.Add(listener);
+
+        try
+        {
+            using var service = GetService(path, VirtualDiskAccess.ReadWriteOverlay, ProviderType.DiscUtils, FakeMBR: false, Unexpected, () => risk);
+            WriteSector(service, 2, 2);
+        }
+        finally
+        {
+            Trace.Listeners.Remove(listener);
+        }
+
+        // Tests that run at the same time can write to the same listener.
+        Assert.Equal(risk, output.ToString().Contains($"Warning: Changes to '{path}'"));
+        Assert.Equal(Pattern(2), ReadStored(Path.Combine(directory, "image_aimdiff.vhd"), 2));
     }
 
     [Theory]

@@ -75,7 +75,19 @@ public static class DevioServiceFactory
     {
         ReadOnly = 1,
         ReadWriteOriginal = 3,
+
+        /// <summary>
+        /// The original image is opened read-only, and changes are stored in a differencing image by the DiscUtils library.
+        /// </summary>
+        /// <remarks>
+        /// This is not the write-temporary mode of the driver, see <see cref="DevioServiceBase.WriteOverlayImageName"/>. That
+        /// mode writes to the overlay file without the file cache. The library writes through the file cache, which is also
+        /// what write-original mode does when it causes the known system-wide deadlock on some versions of Windows. That has not
+        /// been seen with differencing images, but not been ruled out either. Consider <see cref="API.IsSingleThreadFileWriteCacheOS"/>
+        /// before disks are mounted in this mode.
+        /// </remarks>
         ReadWriteOverlay = 7,
+
         ReadOnlyFileSystem = 9,
         ReadWriteFileSystem = 11
     }
@@ -619,6 +631,11 @@ public static class DevioServiceFactory
             }
         }
 
+        if (DiskAccess == VirtualDiskAccess.ReadWriteOverlay && writeCacheDeadlockRisk())
+        {
+            Trace.WriteLine($"Warning: Changes to '{Imagefile}' go to a differencing image through the file cache. A system-wide write-cache deadlock is known to occur on this version of Windows when this is done in write-original mode, and it has not been ruled out for differencing images.");
+        }
+
         var Provider = GetProvider(Imagefile, DiskAccess, ProviderType)
             ?? throw new NotSupportedException($"Cannot open '{Imagefile}' with provider {ProviderType}");
 
@@ -825,10 +842,11 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
                                 throw new IOException($"'{DifferencingPath}' is the original image and cannot be replaced.");
                             }
 
-                            File.Delete(DifferencingPath);
+                            DeleteDifferencingDisk(DifferencingPath);
                         }
 
-                        diffDisk = CreateDifferencingDisk(Disk, DifferencingPath);
+                        // This fails if someone else has created the file in the meantime.
+                        diffDisk = ProviderStorage.OpenDisk(() => Disk.CreateDifferencingDisk(DifferencingPath));
 
                         Disk.Dispose();
 
@@ -997,19 +1015,33 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
         return null;
     }
 
-    private static VirtualDisk CreateDifferencingDisk(VirtualDisk parent, string differencingPath)
+    private static void DeleteDifferencingDisk(string path)
     {
-        // DiscUtils truncates existing files. Reserve the name, so that this can only happen to a new file.
-        new FileStream(differencingPath, FileMode.CreateNew).Dispose();
+        // For ESX images, DiscUtils creates a descriptor and a separate data file with this name.
+        var dataFile = $"{Path.GetFileNameWithoutExtension(path)}-delta.vmdk";
+        var dataPath = Path.Combine(Path.GetDirectoryName(path) ?? "", dataFile);
 
+        if (Path.GetExtension(path).Equals(".vmdk", StringComparison.OrdinalIgnoreCase)
+            && File.Exists(dataPath)
+            && IsVmdkDataFile(path, dataFile))
+        {
+            File.Delete(dataPath);
+        }
+
+        File.Delete(path);
+    }
+
+    private static bool IsVmdkDataFile(string descriptorPath, string dataFile)
+    {
         try
         {
-            return ProviderStorage.OpenDisk(() => parent.CreateDifferencingDisk(differencingPath));
+            using var image = new DiscUtils.Vmdk.DiskImageFile(descriptorPath, FileAccess.Read);
+            return image.ExtentPaths.Contains(dataFile, StringComparer.OrdinalIgnoreCase);
         }
-        catch
+        catch (Exception ex)
         {
-            File.Delete(differencingPath);
-            throw;
+            Trace.WriteLine($"'{descriptorPath}' is not a VMDK descriptor: {ex.Message}");
+            return false;
         }
     }
 
