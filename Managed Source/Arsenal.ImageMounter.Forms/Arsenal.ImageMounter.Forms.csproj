@@ -25,4 +25,8 @@
     <ProjectReference Include="..\Arsenal.ImageMounter\Arsenal.ImageMounter.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="TestProject" />
+  </ItemGroup>
+
 </Project>

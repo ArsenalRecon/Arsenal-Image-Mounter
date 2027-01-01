@@ -51,8 +51,16 @@ public static class DevioServiceFactory
     /// </summary>
     public enum ProviderType
     {
+        /// <summary>
+        /// The file or device itself as a raw disk, without interpreting any image format. This also applies to files
+        /// with an extension of a known image format.
+        /// </summary>
         None,
         LibEwf,
+        /// <summary>
+        /// The contents of a virtual disk image. Some <see cref="VirtualDiskAccess"/> modes use the VhdAccess driver
+        /// for .vhd and .avhd files, see <see cref="GetService(string, VirtualDiskAccess, ProviderType, bool)"/>.
+        /// </summary>
         DiscUtils,
         MultiPartRaw,
         LibAFF4,
@@ -67,7 +75,24 @@ public static class DevioServiceFactory
     {
         ReadOnly = 1,
         ReadWriteOriginal = 3,
+
+        /// <summary>
+        /// The provider stores changes separately from the original image. How this is done depends on the
+        /// <see cref="ProviderType"/>, and not all of them support it.
+        /// </summary>
+        /// <remarks>
+        /// <para>With <see cref="ProviderType.DiscUtils"/>, the original image is opened read-only and changes are stored in a
+        /// differencing image, see <see cref="UseExistingDifferencingDiskUserRequest"/>. The library writes to it through the
+        /// file cache, which is also what write-original mode does when it causes the known system-wide deadlock on some
+        /// versions of Windows. That has not been seen with differencing images, but not been ruled out either. Consider
+        /// <see cref="API.IsSingleThreadFileWriteCacheOS"/> before disks are mounted in this way.</para>
+        /// <para>With <see cref="ProviderType.LibEwf"/>, the libewf library handles the changes and does not use these
+        /// differencing images. Its caching has not been evaluated.</para>
+        /// <para>This is not the native write-temporary mode of the driver, which writes to its overlay file without the file
+        /// cache. See <see cref="DevioServiceBase.WriteOverlayImageName"/>.</para>
+        /// </remarks>
         ReadWriteOverlay = 7,
+
         ReadOnlyFileSystem = 9,
         ReadWriteFileSystem = 11
     }
@@ -134,6 +159,7 @@ public static class DevioServiceFactory
     /// this could specify a flag for read-only mounting.</param>
     /// <param name="DiskAccess"></param>
     /// <param name="ProviderType">One of known image libraries that can handle specified image file.</param>
+    /// <remarks>Selects provider in the same way as <see cref="GetService(string, VirtualDiskAccess, ProviderType, bool)"/>.</remarks>
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public static DevioServiceBase AutoMount(string Imagefile, ScsiAdapter Adapter, ProviderType ProviderType, DeviceFlags Flags, VirtualDiskAccess DiskAccess)
     {
@@ -162,6 +188,7 @@ public static class DevioServiceFactory
     /// <param name="Flags">Additional flags to pass to ScsiAdapter.CreateDevice(). For example,
     /// this could specify a flag for read-only mounting.</param>
     /// <param name="ProviderType">One of known image libraries that can handle specified image file.</param>
+    /// <remarks>Selects provider in the same way as <see cref="GetService(string, FileAccess, ProviderType)"/>.</remarks>
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public static DevioServiceBase AutoMount(string Imagefile, ScsiAdapter Adapter, ProviderType ProviderType, DeviceFlags Flags)
     {
@@ -569,8 +596,23 @@ public static class DevioServiceFactory
     /// <param name="DiskAccess">Read or read/write access to image file and virtual disk device.</param>
     /// <param name="ProviderType">One of known image libraries that can handle specified image file.</param>
     /// <param name="FakeMBR">Controls whether to emulate a complete disk by building a fake MBR </param>
+    /// <remarks>
+    /// <para><see cref="ProviderType.None"/> always gives the file itself as a raw disk, and <see cref="ProviderType.DiscUtils"/>
+    /// always gives the contents of the image.</para>
+    /// <para>With <see cref="ProviderType.DiscUtils"/>, .vhd and .avhd files use the VhdAccess driver in
+    /// <see cref="VirtualDiskAccess.ReadOnly"/> and <see cref="VirtualDiskAccess.ReadWriteOriginal"/> mode when it is running
+    /// and <paramref name="FakeMBR"/> is false. Otherwise they use the DiscUtils library. An image that the driver cannot open
+    /// is not tried with the library. Use <see cref="GetService(string, FileAccess, ProviderType)"/> to always use the library.</para>
+    /// </remarks>
+    /// <exception cref="NotSupportedException">The VhdAccess driver is not running, and writing to the image with the DiscUtils
+    /// library instead has a risk of a system-wide deadlock, see <see cref="API.IsSingleThreadFileWriteCacheOS"/>.</exception>
+    /// <exception cref="IOException">It cannot be determined whether the VhdAccess driver is running.</exception>
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public static DevioServiceBase GetService(string Imagefile, VirtualDiskAccess DiskAccess, ProviderType ProviderType, bool FakeMBR)
+        => GetService(Imagefile, DiskAccess, ProviderType, FakeMBR, IsVhdAccessLoaded, () => API.IsSingleThreadFileWriteCacheOS);
+
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    internal static DevioServiceBase GetService(string Imagefile, VirtualDiskAccess DiskAccess, ProviderType ProviderType, bool FakeMBR, Func<bool> vhdAccessLoaded, Func<bool> writeCacheDeadlockRisk)
     {
         if (ProviderType == ProviderType.None && !FakeMBR)
         {
@@ -578,11 +620,27 @@ public static class DevioServiceFactory
         }
         else if (ProviderType == ProviderType.DiscUtils
             && !FakeMBR
-            && DiskAccess is VirtualDiskAccess.ReadOnly or VirtualDiskAccess.ReadWriteOriginal or VirtualDiskAccess.ReadWriteOverlay
+            && DiskAccess is VirtualDiskAccess.ReadOnly or VirtualDiskAccess.ReadWriteOriginal
             && (Imagefile.EndsWith(".vhd", StringComparison.OrdinalIgnoreCase)
             || Imagefile.EndsWith(".avhd", StringComparison.OrdinalIgnoreCase)))
         {
-            return new DevioNoneService($@"\\?\vhdaccess{NativeFileIO.GetNtPath(Imagefile)}", DiskAccess);
+            if (vhdAccessLoaded())
+            {
+                return new DevioNoneService($@"\\?\vhdaccess{NativeFileIO.GetNtPath(Imagefile)}", DiskAccess);
+            }
+
+            // The caller has not selected the library for writing. It would only be used because the driver is missing.
+            if (DiskAccess == VirtualDiskAccess.ReadWriteOriginal && writeCacheDeadlockRisk())
+            {
+                throw new NotSupportedException($"Cannot open '{Imagefile}' in write-original mode, because the VhdAccess driver is not installed or not running. Without it, a system-wide write-cache deadlock could occur on this version of Windows. Start the driver or open the image in read-only mode.");
+            }
+        }
+
+        if (ProviderType == ProviderType.DiscUtils
+            && DiskAccess == VirtualDiskAccess.ReadWriteOverlay
+            && writeCacheDeadlockRisk())
+        {
+            Trace.WriteLine($"Warning: Changes to '{Imagefile}' go to a differencing image through the file cache. A system-wide write-cache deadlock is known to occur on this version of Windows when this is done in write-original mode, and it has not been ruled out for differencing images.");
         }
 
         var Provider = GetProvider(Imagefile, DiskAccess, ProviderType)
@@ -608,6 +666,11 @@ public static class DevioServiceFactory
     /// <param name="Imagefile">Image file.</param>
     /// <param name="DiskAccess">Read or read/write access to image file and virtual disk device.</param>
     /// <param name="ProviderType">One of known image libraries that can handle specified image file.</param>
+    /// <remarks>
+    /// This always uses the selected provider and never the VhdAccess driver. <see cref="ProviderType.None"/> gives the file
+    /// itself as a raw disk, and <see cref="ProviderType.DiscUtils"/> gives the contents of the image. Applications that
+    /// allow writing should consider <see cref="API.IsSingleThreadFileWriteCacheOS"/>.
+    /// </remarks>
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public static DevioServiceBase GetService(string Imagefile, FileAccess DiskAccess, ProviderType ProviderType)
     {
@@ -616,15 +679,7 @@ public static class DevioServiceFactory
         switch (ProviderType)
         {
             case ProviderType.None:
-                if (Imagefile.EndsWith(".vhd", StringComparison.OrdinalIgnoreCase)
-                    || Imagefile.EndsWith(".avhd", StringComparison.OrdinalIgnoreCase))
-                {
-                    return new DevioNoneService($@"\\?\vhdaccess{NativeFileIO.GetNtPath(Imagefile)}", DiskAccess);
-                }
-                else
-                {
-                    Service = new DevioNoneService(Imagefile, DiskAccess);
-                }
+                Service = new DevioNoneService(Imagefile, DiskAccess);
 
                 break;
 
@@ -640,6 +695,26 @@ public static class DevioServiceFactory
         Service.Description = $"Image file {Imagefile}";
 
         return Service;
+    }
+
+    /// <summary>
+    /// Checks whether the VhdAccess driver is running. Driver setup only includes it for some
+    /// Windows versions and architectures. A driver that is installed but stopped counts as missing, and
+    /// is not started here.
+    /// </summary>
+    /// <exception cref="IOException">The check failed for another reason than a missing driver.</exception>
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    internal static bool IsVhdAccessLoaded()
+    {
+        // The driver creates this link when it starts. Looking it up does not open an image.
+        var loaded = NativeFileIO.TestDosDevice("VhdAccess");
+
+        if (!loaded)
+        {
+            Trace.WriteLine("VhdAccess driver is not loaded.");
+        }
+
+        return loaded;
     }
 
     public static FileAccess GetDirectFileAccessFlags(VirtualDiskAccess DiskAccess) => ((int)DiskAccess & (int)~FileAccess.ReadWrite) != 0
@@ -740,21 +815,46 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
                 {
                     try
                     {
+                        VirtualDisk diffDisk;
+
                         if (File.Exists(DifferencingPath))
                         {
-                            if (UseExistingDifferencingDisk(ref DifferencingPath))
+                            var existingPath = DifferencingPath;
+                            var reuse = UseExistingDifferencingDisk(ref DifferencingPath);
+
+                            if (reuse == true)
                             {
-                                Disk?.Dispose();
-                                Disk = ProviderStorage.OpenDisk(() => VirtualDisk.OpenDisk(DifferencingPath, System.IO.FileAccess.ReadWrite)
-                                    ?? throw new InvalidDataException($"Failed to open existing diff image '{DifferencingPath}'"));
+                                diffDisk = OpenDifferencingDisk(DifferencingPath, Imagefile);
+
+                                Disk.Dispose();
+
+                                Disk = diffDisk;
 
                                 break;
                             }
 
-                            File.Delete(DifferencingPath);
+                            if (DifferencingPath != existingPath)
+                            {
+                                // A decision about the previous file says nothing about this one.
+                                continue;
+                            }
+
+                            if (reuse is null)
+                            {
+                                throw new IOException($"Differencing image '{DifferencingPath}' already exists and may contain changes from an earlier session. Move or rename it to create a new one.");
+                            }
+
+                            if (IsSameFile(DifferencingPath, Imagefile))
+                            {
+                                throw new IOException($"'{DifferencingPath}' is the original image and cannot be replaced.");
+                            }
+
+                            DeleteDifferencingDisk(DifferencingPath);
                         }
 
-                        var diffDisk = ProviderStorage.OpenDisk(() => Disk.CreateDifferencingDisk(DifferencingPath));
+                        // This fails if someone else has created the file in the meantime, as long as it is opened by OpenDisk
+                        // and not by another OpeningFile subscriber.
+                        diffDisk = ProviderStorage.OpenDisk(() => Disk.CreateDifferencingDisk(DifferencingPath));
 
                         Disk.Dispose();
 
@@ -763,9 +863,13 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
                         break;
                     }
                     catch (Exception ex)
-                    when (!ex.Enumerate().OfType<OperationCanceledException>().Any()
-                        && HandleDifferencingDiskCreationError(ex, ref DifferencingPath))
+                    when (!ex.Enumerate().OfType<OperationCanceledException>().Any())
                     {
+                        // Not in the exception filter, because a rejected file is still open when that runs.
+                        if (!HandleDifferencingDiskCreationError(ex, ref DifferencingPath))
+                        {
+                            throw;
+                        }
                     }
                 }
 
@@ -803,6 +907,152 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
         }
     }
 
+    private static VirtualDisk OpenDifferencingDisk(string differencingPath, string parentPath)
+    {
+        VirtualDisk Open(FileAccess access)
+            => ProviderStorage.OpenDisk(() => VirtualDisk.OpenDisk(differencingPath, access)
+                ?? throw new InvalidDataException($"Failed to open existing diff image '{differencingPath}'"));
+
+        // Some formats update the file as soon as it is opened for writing, so this needs to be known before that.
+        using (var disk = Open(FileAccess.Read))
+        {
+            VerifyParent(disk.Layers.First(), differencingPath, parentPath);
+        }
+
+        return Open(FileAccess.ReadWrite);
+    }
+
+    /// <summary>
+    /// Verifies that the file that DiscUtils has opened as immediate parent is the requested image. An identifier
+    /// is not enough, because copies of an image have the same one. A path is not enough, because the image
+    /// that it leads to can have been replaced.
+    /// </summary>
+    private static void VerifyParent(VirtualDiskLayer differencing, string differencingPath, string parentPath)
+    {
+        if (!differencing.NeedsParent)
+        {
+            throw new InvalidDataException($"'{differencingPath}' is not a differencing image.");
+        }
+
+        // DiscUtils also uses the first location that exists.
+        var locator = differencing.RelativeFileLocator!;
+        var actualParent = locator.GetFullPath(differencing.GetParentLocations().First(locator.Exists));
+
+        if (!IsSameFile(actualParent, parentPath))
+        {
+            throw new InvalidDataException($"The parent of differencing image '{differencingPath}' is '{actualParent}' and not '{parentPath}'.");
+        }
+
+        switch (differencing)
+        {
+            case DiscUtils.Vhd.DiskImageFile:
+            case DiscUtils.Vhdx.DiskImageFile:
+                // DiscUtils has compared the identifiers when it opened the parent.
+                break;
+
+            case DiscUtils.Vmdk.DiskImageFile:
+                if (GetVmdkContentId(differencingPath, "parentCID") is not { } parentId
+                    || parentId != GetVmdkContentId(actualParent, "CID"))
+                {
+                    throw new InvalidDataException($"'{actualParent}' has been changed or replaced after differencing image '{differencingPath}' was created.");
+                }
+
+                break;
+
+            default:
+                throw new NotSupportedException($"Cannot verify the parent of differencing image '{differencingPath}'.");
+        }
+    }
+
+    private static bool IsSameFile(string path1, string path2)
+    {
+        if (string.Equals(Path.GetFullPath(path1), Path.GetFullPath(path2), StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        {
+            return false;
+        }
+
+        // Identifiers can be reused when a file is deleted, so both files need to be open at the same time.
+        using var file1 = new FileStream(path1, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var file2 = new FileStream(path2, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var id1 = NativeFileIO.ByHandleFileInformation.FromHandle(file1.SafeFileHandle);
+        var id2 = NativeFileIO.ByHandleFileInformation.FromHandle(file2.SafeFileHandle);
+
+        return id1.FileIndexAndSequence != 0
+            && id1.FileIndexAndSequence == id2.FileIndexAndSequence
+            && id1.VolumeSerialNumber == id2.VolumeSerialNumber;
+    }
+
+    /// <summary>
+    /// Reads a content identifier from a VMDK descriptor. DiscUtils neither compares these nor makes them available.
+    /// </summary>
+    private static uint? GetVmdkContentId(string path, string name)
+    {
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var binary = new BinaryReader(file);
+        Stream descriptor = file;
+
+        // "KDMV" starts a sparse extent with an embedded descriptor. Other files are the descriptor itself.
+        if (file.Length >= 512 && binary.ReadUInt32() == 0x564D444B)
+        {
+            file.Position = 28;
+            var offset = binary.ReadInt64() * 512;
+            var length = binary.ReadInt64() * 512;
+            descriptor = new SubStream(file, offset, length);
+        }
+
+        descriptor.Position = 0;
+        using var reader = new StreamReader(descriptor);
+
+        while (reader.ReadLine() is { } line)
+        {
+            var parts = line.Split('=');
+
+            if (parts.Length == 2
+                && parts[0].Trim().Equals(name, StringComparison.OrdinalIgnoreCase)
+                && uint.TryParse(parts[1].Trim(), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var id))
+            {
+                return id;
+            }
+        }
+
+        return null;
+    }
+
+    private static void DeleteDifferencingDisk(string path)
+    {
+        // For ESX images, DiscUtils creates a descriptor and a separate data file with this name.
+        var dataFile = $"{Path.GetFileNameWithoutExtension(path)}-delta.vmdk";
+        var dataPath = Path.Combine(Path.GetDirectoryName(path) ?? "", dataFile);
+
+        if (Path.GetExtension(path).Equals(".vmdk", StringComparison.OrdinalIgnoreCase)
+            && File.Exists(dataPath)
+            && IsVmdkDataFile(path, dataFile))
+        {
+            File.Delete(dataPath);
+        }
+
+        File.Delete(path);
+    }
+
+    private static bool IsVmdkDataFile(string descriptorPath, string dataFile)
+    {
+        try
+        {
+            using var image = new DiscUtils.Vmdk.DiskImageFile(descriptorPath, FileAccess.Read);
+            return image.ExtentPaths.Contains(dataFile, StringComparer.OrdinalIgnoreCase);
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"'{descriptorPath}' is not a VMDK descriptor: {ex.Message}");
+            return false;
+        }
+    }
+
     public class PathExceptionEventArgs : EventArgs
     {
         public Exception? Exception { get; set; }
@@ -812,6 +1062,14 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
         public bool Handled { get; set; }
     }
 
+    /// <summary>
+    /// Raised when a differencing image cannot be opened or created in
+    /// <see cref="VirtualDiskAccess.ReadWriteOverlay"/> mode. This includes an existing file when no handler of
+    /// <see cref="UseExistingDifferencingDiskUserRequest"/> has decided about it, and one that does not belong to
+    /// the requested image. Such files are not changed. Set <see cref="PathExceptionEventArgs.Handled"/> to try
+    /// again, usually with another <see cref="PathExceptionEventArgs.Path"/>. A handler can also throw
+    /// <see cref="OperationCanceledException"/> to cancel.
+    /// </summary>
     public static event EventHandler<PathExceptionEventArgs>? DifferencingDiskCreationError;
 
     private static bool HandleDifferencingDiskCreationError(Exception ex, ref string differencingPath)
@@ -831,14 +1089,50 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
 
     public class PathRequestEventArgs : EventArgs
     {
+        private bool? response;
+
+        /// <summary>
+        /// Path to the existing file. Can be changed to use another file. A new file is created if nothing exists
+        /// at that path, and this does not need a <see cref="Response"/>.
+        /// </summary>
         public string? Path { get; set; }
 
-        public bool Response { get; set; }
+        /// <summary>
+        /// Set to true to open the file at <see cref="Path"/> and keep the changes in it. It needs to be a differencing
+        /// image with the requested image as immediate parent. Set to false to delete the file and create a new one.
+        /// </summary>
+        /// <remarks>
+        /// <para>The value is false until it is set, but this does not count as a decision. An existing file is only deleted
+        /// if a handler has set this property to false. Earlier versions also deleted it when no handler had set it.</para>
+        /// <para>A file is only used if its parent is the requested image and the identifiers match. This does not show that
+        /// the contents of the parent are unchanged, see <see cref="UseExistingDifferencingDiskUserRequest"/>.</para>
+        /// </remarks>
+        public bool Response
+        {
+            get => response ?? false;
+            set => response = value;
+        }
+
+        /// <summary>The value that handlers have set for <see cref="Response"/>, or null if none of them has.</summary>
+        internal bool? Decision => response;
     }
 
+    /// <summary>
+    /// Raised in <see cref="VirtualDiskAccess.ReadWriteOverlay"/> mode when the differencing image already exists.
+    /// A handler decides whether the file is used or replaced by setting <see cref="PathRequestEventArgs.Response"/>,
+    /// or selects another path. It is asked again if it selects another existing file without setting the response to
+    /// true. It can throw <see cref="OperationCanceledException"/> to cancel. The file is kept and the operation fails
+    /// if there is no handler, or if no handler decides.
+    /// </summary>
+    /// <remarks>
+    /// <para>With more than one handler, the last one that sets a value decides.</para>
+    /// <para>A differencing image only has the changes. The original image, and any images that it depends on itself, must
+    /// stay unchanged for as long as the differencing image is needed. Otherwise the contents can be wrong without any
+    /// error, because changes to these images are only detected in some cases.</para>
+    /// </remarks>
     public static event EventHandler<PathRequestEventArgs>? UseExistingDifferencingDiskUserRequest;
 
-    private static bool UseExistingDifferencingDisk(ref string differencingPath)
+    private static bool? UseExistingDifferencingDisk(ref string differencingPath)
     {
         var e = new PathRequestEventArgs
         {
@@ -849,7 +1143,7 @@ Formats currently supported: {string.Join(", ", VirtualDiskManager.SupportedDisk
 
         differencingPath = e.Path;
 
-        return e.Response;
+        return e.Decision;
     }
 
     /// <summary>

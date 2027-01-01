@@ -3759,6 +3759,30 @@ Currently, the following application has files open on this volume:
         }
     }
 
+    /// <summary>
+    /// Checks whether a DOS device name exists. Other errors throw an exception, while
+    /// <see cref="QueryDosDevice(string)"/> returns an empty result for them too.
+    /// </summary>
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    internal static bool TestDosDevice(string dosDevice)
+    {
+        Span<char> target = stackalloc char[1024];
+
+        if (UnsafeNativeMethods.QueryDosDeviceW(dosDevice.AsRef(), out target[0], target.Length) != 0)
+        {
+            return true;
+        }
+
+        var ex = new Win32Exception();
+
+        return ex.NativeErrorCode switch
+        {
+            NativeConstants.ERROR_FILE_NOT_FOUND => false,
+            NativeConstants.ERROR_INSUFFICIENT_BUFFER => true,
+            _ => throw new IOException($"Cannot check whether device '{dosDevice}' exists", ex)
+        };
+    }
+
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public static string GetNtPath(string Win32Path)
     {

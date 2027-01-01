@@ -148,8 +148,15 @@ public class DevioNoneService : DevioServiceBase
         DiskAccess = FileAccess.Read | (provider.CanWrite ? FileAccess.Write : 0);
     }
 
-    private static long GetVhdSize(string imageFile)
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    private static long GetVhdTemplateSize(string imageFile)
     {
+        // The driver composes the image and the RAM disk. There is no user-mode alternative.
+        if (!DevioServiceFactory.IsVhdAccessLoaded())
+        {
+            throw new NotSupportedException("RAM disks based on VHD images need the VhdAccess driver, which is not installed or not running on this computer.");
+        }
+
         using var disk = new DiscUtils.Vhd.Disk(imageFile, FileAccess.Read);
 
         return disk.Capacity;
@@ -161,9 +168,10 @@ public class DevioNoneService : DevioServiceBase
     /// a dynamically expanding RAM disk based on the contents of the supplied VHD image.
     /// </summary>
     /// <param name="vhdTemplate">Path to VHD image file to use as template for the RAM disk.</param>
+    /// <exception cref="NotSupportedException">The vhdaccess driver is not running.</exception>
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public DevioNoneService(string vhdTemplate)
-        : base(new DummyProvider(GetVhdSize(vhdTemplate)), ownsProvider: true)
+        : base(new DummyProvider(GetVhdTemplateSize(vhdTemplate)), ownsProvider: true)
     {
         DiskAccess = FileAccess.ReadWrite;
 
