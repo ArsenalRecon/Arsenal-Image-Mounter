@@ -426,18 +426,33 @@ public static class DriverSetup
 
         if (svc.IsInvalid)
         {
-            var ex = new Win32Exception();
-
-            if (ex.NativeErrorCode == NativeConstants.ERROR_SERVICE_DOES_NOT_EXIST)
-            {
-                Trace.WriteLine($"Service '{serviceName}' is not installed.");
-                return;
-            }
-
-            throw new Exception("OpenService", ex);
+            HandleRemoveError("OpenService", serviceName, new Win32Exception());
+            return;
         }
 
-        NativeFileIO.UnsafeNativeMethods.DeleteService(svc);
+        DeleteService(svc, serviceName);
+    }
+
+    internal static void DeleteService(NativeFileIO.SafeServiceHandle svc, string serviceName)
+    {
+        if (!NativeFileIO.UnsafeNativeMethods.DeleteService(svc))
+        {
+            HandleRemoveError("DeleteService", serviceName, new Win32Exception());
+        }
+    }
+
+    /// <summary>
+    /// Ignores errors which mean that the service is already gone. Windows keeps a deleted service
+    /// until all handles to it are closed, and until then reports that it is marked for deletion.
+    /// </summary>
+    internal static void HandleRemoveError(string function, string serviceName, Win32Exception ex)
+    {
+        if ((uint)ex.NativeErrorCode is not (NativeConstants.ERROR_SERVICE_DOES_NOT_EXIST or NativeConstants.ERROR_SERVICE_MARKED_FOR_DELETE))
+        {
+            throw new Exception($"{function} failed for service '{serviceName}'", ex);
+        }
+
+        Trace.WriteLine($"{function} for service '{serviceName}': {ex.Message}");
     }
 
     private static void CheckCompatibility(IWin32Window ownerWindow)

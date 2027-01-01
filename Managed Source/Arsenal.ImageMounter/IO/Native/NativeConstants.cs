@@ -169,6 +169,7 @@ public static class NativeConstants
     public const uint SERVICE_ERROR_IGNORE = 0x0U;
     public const uint SERVICE_CONTROL_STOP = 0x1U;
     public const uint ERROR_SERVICE_DOES_NOT_EXIST = 1060U;
+    public const uint ERROR_SERVICE_MARKED_FOR_DELETE = 1072U;
     public const uint ERROR_SERVICE_ALREADY_RUNNING = 1056U;
 
     public const uint DIGCF_DEFAULT = 0x1U;
