@@ -384,26 +384,12 @@ public static class DriverSetup
 
             for (var i = 0; i < removeDrivers.Length; i++)
             {
-                using var svc = NativeFileIO.UnsafeNativeMethods.OpenServiceW(scm, removeDrivers[i].AsRef(), 983103);
-
-                if (svc.IsInvalid)
-                {
-                    throw new Exception("OpenService", new Win32Exception());
-                }
-
-                NativeFileIO.UnsafeNativeMethods.DeleteService(svc);
+                RemoveService(scm, removeDrivers[i]);
             }
 
             for (var i = 0; i < removeServices.Length; i++)
             {
-                using var svc = NativeFileIO.UnsafeNativeMethods.OpenServiceW(scm, removeServices[i].AsRef(), 983103);
-
-                if (svc.IsInvalid)
-                {
-                    throw new Exception("OpenService", new Win32Exception());
-                }
-
-                NativeFileIO.UnsafeNativeMethods.DeleteService(svc);
+                RemoveService(scm, removeServices[i]);
             }
         }
 
@@ -426,6 +412,32 @@ public static class DriverSetup
                 File.Delete(serviceExeFile);
             }
         }
+    }
+
+    /// <summary>
+    /// Deletes a service if it exists. Setup does not install all of them on every platform, and
+    /// an earlier attempt to uninstall may have removed some of them.
+    /// </summary>
+    /// <param name="scm">Service control manager handle.</param>
+    /// <param name="serviceName">Name of service to delete.</param>
+    internal static void RemoveService(NativeFileIO.SafeServiceHandle scm, string serviceName)
+    {
+        using var svc = NativeFileIO.UnsafeNativeMethods.OpenServiceW(scm, serviceName.AsRef(), 983103);
+
+        if (svc.IsInvalid)
+        {
+            var ex = new Win32Exception();
+
+            if (ex.NativeErrorCode == NativeConstants.ERROR_SERVICE_DOES_NOT_EXIST)
+            {
+                Trace.WriteLine($"Service '{serviceName}' is not installed.");
+                return;
+            }
+
+            throw new Exception("OpenService", ex);
+        }
+
+        NativeFileIO.UnsafeNativeMethods.DeleteService(svc);
     }
 
     private static void CheckCompatibility(IWin32Window ownerWindow)
