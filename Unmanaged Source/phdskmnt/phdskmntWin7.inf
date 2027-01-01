@@ -43,8 +43,9 @@ awealloc.sys = 1, x64
 deviodrv.sys = 1, x64
 deviosvc.exe = 1, x64
 
-[SourceDisksFiles.arm]
+[DestinationDirs]
 PhysicalDiskMounterSysFiles = 12
+VhdAccessSysFiles = 12
 SvcFiles = 11
 
 [Manufacturer]
