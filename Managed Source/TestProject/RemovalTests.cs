@@ -12,6 +12,7 @@ using Microsoft.Win32.SafeHandles;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -516,13 +517,119 @@ public sealed class RemovalTests
     }
 
     [Fact]
-    public void FailureOpeningAChildIsNotAnAddressQueryResult()
+    public void ChildOpen55PreservesTheNodeAndDoesNotRequestRollbackDiscovery()
     {
-        var openError = new Win32Exception(55);
-        var failure = Assert.ThrowsAny<IOException>(() => DeviceRemoval.ResolveDevicePath(7, [12u], child =>
-            QueryChild(child, 0, 0, openError)));
-        Assert.IsNotType<NativeFileIO.RemovalChildException>(failure);
-        Assert.Same(openError, failure.InnerException);
+        var error = new Win32Exception(NativeConstants.ERROR_DEV_NOT_EXIST);
+        (string, SCSI_ADDRESS) Identify(uint child)
+        {
+            return child == 12 ? QueryChild(child, 0, 0, error) : QueryChild(child, 0, 0);
+        }
+
+        var failure = Assert.Throws<NativeFileIO.RemovalChildOpenException>(() =>
+            DeviceRemoval.ResolveDevicePath(7, [12u], Identify));
+        Assert.Equal(12u, failure.Child);
+        Assert.Same(error, failure.InnerException);
+        Assert.False(DeviceRemoval.IsDiscoveryPending(failure));
+        Assert.Equal(new RemovalPath(13, "pdo"), DeviceRemoval.ResolveDevicePath(7, [12u, 13u], Identify));
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public void ChildOpen55OnlyRepeatsTheInitialSnapshotWithASerial(bool serial, bool persistent)
+    {
+        var devices = new Devices();
+        if (!serial)
+        {
+            devices.Identity = devices.Identity with { Serial = null };
+        }
+
+        var first = new Win32Exception(NativeConstants.ERROR_DEV_NOT_EXIST);
+        var second = new Win32Exception(NativeConstants.ERROR_DEV_NOT_EXIST);
+        var scans = 0;
+        devices.Discover = () =>
+        {
+            if (++scans == 1 || persistent)
+            {
+                _ = DeviceRemoval.ResolveDevicePath(7, [12u], child =>
+                    QueryChild(child, 0, 0, scans == 1 ? first : second));
+            }
+
+            return devices.Volumes;
+        };
+
+        if (!serial)
+        {
+            var failure = Assert.Throws<NativeFileIO.RemovalChildOpenException>(() =>
+                devices.RemoveDeviceSafe(7, allowDiscoveryRetry: true));
+            Assert.Same(first, failure.InnerException);
+            Assert.Equal(["snapshot"], devices.Calls);
+        }
+        else if (persistent)
+        {
+            var failure = Assert.Throws<IOException>(() => devices.RemoveDeviceSafe(7, allowDiscoveryRetry: true));
+            var causes = Assert.IsType<AggregateException>(failure.InnerException).InnerExceptions;
+            Assert.Collection(causes,
+                error => Assert.Same(first, Assert.IsType<NativeFileIO.RemovalChildOpenException>(error).InnerException),
+                error => Assert.Same(second, Assert.IsType<NativeFileIO.RemovalChildOpenException>(error).InnerException));
+            Assert.Equal(["snapshot", "snapshot"], devices.Calls);
+        }
+        else
+        {
+            devices.RemoveDeviceSafe(7, allowDiscoveryRetry: true);
+            Assert.Equal(["snapshot", "snapshot", "probe A", "state A", "open A", "filesystem A",
+                          "flush A", "lock A", "dismount A", "offline A", "remove 7"], devices.Calls);
+        }
+
+        devices.AssertClosed();
+    }
+
+    private static string CaptureTrace(Action action)
+    {
+        using var output = new StringWriter();
+        using var listener = new TextWriterTraceListener(output);
+        _ = Trace.Listeners.Add(listener);
+        try
+        {
+            action();
+        }
+        finally
+        {
+            Trace.Listeners.Remove(listener);
+        }
+
+        return output.ToString();
+    }
+
+    [Fact]
+    public void PersistentSiblingOpenFailureStopsAfterOneRecheck()
+    {
+        var devices = new Devices();
+        var error = new Win32Exception(NativeConstants.ERROR_DEV_NOT_EXIST);
+        devices.OnOperation = operation =>
+        {
+            if (operation == "flush A")
+            {
+                devices.OnInspect = () => _ = DeviceRemoval.ResolveDevicePath(7, [12u], child =>
+                    QueryChild(child, 0, 0, error));
+            }
+        };
+
+        var log = CaptureTrace(() =>
+        {
+            var failure = Assert.Throws<IOException>(() => devices.RemoveDeviceSafe(7));
+            var causes = Assert.IsType<AggregateException>(failure.InnerException).InnerExceptions;
+            Assert.Equal(2, causes.Count);
+            Assert.NotSame(causes[0], causes[1]);
+            Assert.All(causes, cause =>
+                Assert.Same(error, Assert.IsType<NativeFileIO.RemovalChildOpenException>(cause).InnerException));
+        });
+
+        Assert.Contains("Post-flush recheck of device 000007 failed", log);
+        Assert.Equal(7, devices.Inspections);
+        Assert.Equal("flush A", devices.Calls.Last());
+        devices.AssertClosed();
     }
 
     [Fact]
@@ -572,6 +679,13 @@ public sealed class RemovalTests
         Reject([12u], child => QueryChild(child, 0, NativeConstants.ERROR_NO_SUCH_DEVICE));
         Reject([12u], child => QueryChild(child, NativeConstants.ERROR_NO_SUCH_DEVICE, 0));
         Reject([12u], _ => throw missing);
+
+        var gone = new Win32Exception(NativeConstants.ERROR_DEV_NOT_EXIST);
+        Reject(Interrupted(), child => QueryChild(child, 0, 0, gone));
+        Reject([12u, 13u], child => QueryChild(child, 0, 0, gone));
+        Reject([12u, 13u], child => QueryChild(child, 0, 0, child == 12 ? gone : missing));
+        Reject([12u], _ => throw gone);
+        Reject([12u], _ => throw new IOException("Unrelated lookup", gone));
         Assert.False(DeviceRemoval.IsDiscoveryPending(new DriveNotFoundException()));
     }
 
@@ -623,10 +737,13 @@ public sealed class RemovalTests
         Assert.False(prepared.TryBeginRecheck(devices.Identity, original, original with { Child = 11 }, failure));
         Assert.False(prepared.TryBeginRecheck(devices.Identity, original, original with { NtPath = "changed" }, failure));
         Assert.False(prepared.TryBeginRecheck(devices.Identity with { Serial = " " }, original, original, failure));
-        Assert.False(prepared.TryBeginRecheck(devices.Identity, original, original, new(target, 0xD)));
-        Assert.False(prepared.TryBeginRecheck(devices.Identity, original, original, new(departing, 55u)));
+        Assert.False(prepared.TryBeginRecheck(devices.Identity, original, original,
+            new NativeFileIO.RemovalChildException(target, 0xD)));
+        Assert.False(prepared.TryBeginRecheck(devices.Identity, original, original,
+            new NativeFileIO.RemovalChildException(departing, 55u)));
         Assert.True(prepared.TryBeginRecheck(devices.Identity, original, original, failure));
-        Assert.False(prepared.TryBeginRecheck(devices.Identity, original, original, new(11, new Win32Exception(55))));
+        Assert.False(prepared.TryBeginRecheck(devices.Identity, original, original,
+            new NativeFileIO.RemovalChildException(11, new Win32Exception(55))));
 
         devices.Target = original;
         devices.AddSecondVolume();
@@ -637,15 +754,12 @@ public sealed class RemovalTests
         Assert.Equal(assigned ? 16 : 17, devices.Queries);
     }
 
+    public static TheoryData<ChildFailure, string> OtherInspectionPhases => ChildFailuresAt(
+        "snapshot", "probe A", "open A", "filesystem A", "lock A", "dismount A", "offline A");
+
     [Theory]
-    [InlineData("snapshot")]
-    [InlineData("probe A")]
-    [InlineData("open A")]
-    [InlineData("filesystem A")]
-    [InlineData("lock A")]
-    [InlineData("dismount A")]
-    [InlineData("offline A")]
-    public void DisappearingChildOutsideThePostFlushCheckCannotRepeatInspection(string operation)
+    [MemberData(nameof(OtherInspectionPhases))]
+    public void DisappearingChildOutsideThePostFlushCheckCannotRepeatInspection(ChildFailure failure, string operation)
     {
         var devices = new Devices();
         var failures = 0;
@@ -656,7 +770,7 @@ public sealed class RemovalTests
                 devices.OnInspect = () =>
                 {
                     failures++;
-                    _ = DeviceRemoval.ResolveDevicePath(7, [12u], child => QueryChild(child, 0xD, 0));
+                    _ = DeviceRemoval.ResolveDevicePath(7, [12u], child => FailChild(child, failure));
                 };
             }
         };
@@ -669,69 +783,121 @@ public sealed class RemovalTests
         devices.AssertClosed();
     }
 
-    private static void InterruptNextInspection(Devices devices, bool address, Action? onFailure = null)
+    public enum ChildFailure
+    {
+        Property,
+        Open,
+        Address
+    }
+
+    private static TheoryData<ChildFailure, string> ChildFailuresAt(params string[] cases)
+    {
+        var data = new TheoryData<ChildFailure, string>();
+        foreach (var scenario in cases)
+        {
+            data.Add(ChildFailure.Property, scenario);
+            data.Add(ChildFailure.Open, scenario);
+            data.Add(ChildFailure.Address, scenario);
+        }
+
+        return data;
+    }
+
+    private static void AssertChildFailure(Exception? cause, ChildFailure failure, uint child)
+    {
+        var error = Assert.IsAssignableFrom<NativeFileIO.RemovalChildFailure>(cause);
+        Assert.Equal(child, error.Child);
+        switch (failure)
+        {
+            case ChildFailure.Open:
+                Assert.Equal(55, Assert.IsType<NativeFileIO.RemovalChildOpenException>(error).OpenError);
+                break;
+            case ChildFailure.Address:
+                Assert.Equal(55, Assert.IsType<NativeFileIO.RemovalChildException>(error).ScsiAddressError);
+                break;
+            case ChildFailure.Property:
+                Assert.Equal(0xDu, Assert.IsType<NativeFileIO.RemovalChildException>(error).PhysicalDeviceObjectStatus);
+                break;
+        }
+    }
+
+    private static (string Path, SCSI_ADDRESS Address) FailChild(uint child, ChildFailure failure)
+    {
+        return failure switch
+        {
+            ChildFailure.Property => QueryChild(child, 0xD, 0),
+            ChildFailure.Open => QueryChild(child, 0, 0, new Win32Exception(NativeConstants.ERROR_DEV_NOT_EXIST)),
+            ChildFailure.Address => QueryChild(child, 0, NativeConstants.ERROR_DEV_NOT_EXIST),
+            _ => throw new ArgumentOutOfRangeException(nameof(failure))
+        };
+    }
+
+    internal static void InterruptNextInspection(Devices devices, ChildFailure failure, Action? onFailure = null,
+                                                 uint departing = 12)
     {
         devices.OnInspect = () =>
         {
             devices.OnInspect = null;
             onFailure?.Invoke();
-            _ = DeviceRemoval.ResolveDevicePath(7, [12u], child =>
-                address ? QueryChild(child, 0, 55) : QueryChild(child, 0xD, 0));
+            _ = DeviceRemoval.ResolveDevicePath(7, [departing], child => FailChild(child, failure));
         };
     }
 
     [Theory]
-    [InlineData(true, false, "flush A")]
-    [InlineData(true, true, "flush B")]
-    [InlineData(false, false, "flush B")]
-    [InlineData(false, true, "flush A")]
-    public void OneFreshInspectionAfterFlushResumesAtTheSameLock(bool assigned, bool address, string operation)
+    [InlineData(true, ChildFailure.Property, "flush A")]
+    [InlineData(true, ChildFailure.Address, "flush B")]
+    [InlineData(false, ChildFailure.Property, "flush B")]
+    [InlineData(false, ChildFailure.Address, "flush A")]
+    [InlineData(true, ChildFailure.Open, "flush A")]
+    [InlineData(true, ChildFailure.Open, "flush B")]
+    [InlineData(false, ChildFailure.Open, "flush A")]
+    [InlineData(false, ChildFailure.Open, "flush B")]
+    public void OneFreshInspectionAfterFlushResumesAtTheSameLock(bool assigned, ChildFailure failure, string operation)
     {
-        var devices = new Devices();
+        var target = assigned ? 13u : 12u;
+        var departing = assigned ? 12u : 13u;
+        var devices = new Devices { Target = new(target, "pdo") };
         devices.AddSecondVolume();
         devices.OnOperation = action =>
         {
             if (action == operation)
             {
-                InterruptNextInspection(devices, address, () =>
+                InterruptNextInspection(devices, failure, () =>
                 {
                     var previous = devices.Queries;
                     devices.OnInspect = () =>
                     {
                         devices.OnInspect = null;
                         Assert.Equal(previous + 1, devices.Queries);
-                        devices.Target = DeviceRemoval.ResolveDevicePath(7, [13u], child => QueryChild(child, 0, 0));
+                        devices.Target = DeviceRemoval.ResolveDevicePath(7, [target], child => QueryChild(child, 0, 0));
                     };
-                });
+                }, departing);
             }
         };
 
-        devices.RemoveSafely(assigned);
+        var log = CaptureTrace(() => devices.RemoveSafely(assigned));
+        Assert.Contains($"Rechecking device 000007, target child {target} after flush", log);
+        Assert.Contains(failure switch
+        {
+            ChildFailure.Open => $"Cannot open child {departing} to query its SCSI address. Win32=55",
+            ChildFailure.Address => $"Cannot query the SCSI address of child {departing}. Win32=55",
+            _ => $"Cannot resolve the physical device object for child {departing}. CONFIGRET=0xD"
+        }, log);
+        Assert.Contains("Post-flush recheck of device 000007 succeeded", log);
         AssertTwoVolumeRemoval(devices);
         Assert.Equal(4, devices.Handles.Count);
         Assert.Equal(16, devices.Inspections);
         Assert.Equal(assigned ? 18 : 19, devices.Queries);
     }
 
+    public static TheoryData<ChildFailure, string> RecheckChanges => ChildFailuresAt(
+        "gone", "reused", "incomplete", "backing", "generation during inspection", "geometry during inspection",
+        "incomplete after inspection", "child", "path", "serial", "address", "disk number", "type", "write state",
+        "extents", "name", "second failure");
+
     [Theory]
-    [InlineData("gone")]
-    [InlineData("reused")]
-    [InlineData("incomplete")]
-    [InlineData("backing")]
-    [InlineData("generation during inspection")]
-    [InlineData("geometry during inspection")]
-    [InlineData("incomplete after inspection")]
-    [InlineData("child")]
-    [InlineData("path")]
-    [InlineData("serial")]
-    [InlineData("address")]
-    [InlineData("disk number")]
-    [InlineData("type")]
-    [InlineData("write state")]
-    [InlineData("extents")]
-    [InlineData("name")]
-    [InlineData("second failure")]
-    public void InconclusiveRecheckRetainsBothCausesAndReleasesEarlierLocks(string change)
+    [MemberData(nameof(RecheckChanges))]
+    public void InconclusiveRecheckRetainsBothCausesAndReleasesEarlierLocks(ChildFailure failure, string change)
     {
         var devices = new Devices();
         devices.AddSecondVolume();
@@ -794,7 +960,7 @@ public sealed class RemovalTests
         {
             if (action == "flush B")
             {
-                InterruptNextInspection(devices, address: false, () =>
+                InterruptNextInspection(devices, failure, () =>
                 {
                     inspections = devices.Inspections;
                     switch (change)
@@ -822,9 +988,7 @@ public sealed class RemovalTests
         var error = Assert.Throws<IOException>(() => devices.RemoveDeviceSafe(7));
         var causes = Assert.IsType<AggregateException>(error.InnerException).InnerExceptions;
         Assert.Equal(2, causes.Count);
-        var first = Assert.IsType<NativeFileIO.RemovalChildException>(causes[0]);
-        Assert.Equal(12u, first.Child);
-        Assert.Equal(0xDu, first.PhysicalDeviceObjectStatus);
+        AssertChildFailure(causes[0], failure, 12);
         Assert.IsAssignableFrom<IOException>(causes[1]);
         if (change == "second failure")
         {
@@ -846,8 +1010,11 @@ public sealed class RemovalTests
         devices.AssertClosed();
     }
 
-    [Fact]
-    public void SecondInterruptedVolumeStopsTheAttemptAndReleasesTheFirstLock()
+    [Theory]
+    [InlineData(ChildFailure.Property, ChildFailure.Address)]
+    [InlineData(ChildFailure.Open, ChildFailure.Property)]
+    [InlineData(ChildFailure.Address, ChildFailure.Open)]
+    public void SecondInterruptedVolumeStopsTheAttemptAndReleasesTheFirstLock(ChildFailure first, ChildFailure second)
     {
         var devices = new Devices();
         devices.AddSecondVolume();
@@ -855,12 +1022,12 @@ public sealed class RemovalTests
         {
             if (action is "flush A" or "flush B")
             {
-                InterruptNextInspection(devices, address: action == "flush B");
+                InterruptNextInspection(devices, action == "flush B" ? second : first);
             }
         };
 
         var error = Assert.Throws<IOException>(() => devices.RemoveDeviceSafe(7));
-        Assert.Equal(55, Assert.IsType<NativeFileIO.RemovalChildException>(error.InnerException).ScsiAddressError);
+        AssertChildFailure(error.InnerException, second, 12);
         Assert.Equal(["snapshot", "probe A", "state A", "open A", "filesystem A", "flush A", "lock A",
                       "probe B", "state B", "open B", "filesystem B", "flush B"], devices.Calls);
         devices.AssertClosed();
@@ -871,7 +1038,7 @@ public sealed class RemovalTests
         {
             if (action == "flush B")
             {
-                InterruptNextInspection(devices, address: true);
+                InterruptNextInspection(devices, second);
             }
         };
         devices.RemoveAllDevicesSafe([7, 8]);
@@ -879,13 +1046,12 @@ public sealed class RemovalTests
         devices.AssertClosed();
     }
 
+    public static TheoryData<ChildFailure, string> UncertainChildren => ChildFailuresAt(
+        "target", "missing serial", "unverified", "different path", "unknown", "mixed", "multiple");
+
     [Theory]
-    [InlineData("target")]
-    [InlineData("missing serial")]
-    [InlineData("unverified")]
-    [InlineData("different path")]
-    [InlineData("mixed")]
-    public void UncertainSiblingEvidenceCannotAuthorizeAFreshInspection(string change)
+    [MemberData(nameof(UncertainChildren))]
+    public void UncertainSiblingEvidenceCannotAuthorizeAFreshInspection(ChildFailure failure, string change)
     {
         var devices = new Devices();
         if (change == "missing serial")
@@ -908,14 +1074,14 @@ public sealed class RemovalTests
             }
             else if (action == "flush A")
             {
-                if (change == "mixed")
+                if (change is "mixed" or "multiple")
                 {
                     devices.OnInspect = () => _ = DeviceRemoval.ResolveDevicePath(7, [11u, 12u], child =>
-                        child == 11 ? QueryChild(child, 0xD, 0) : throw new UnauthorizedAccessException());
+                        child == 12 && change == "mixed" ? throw new UnauthorizedAccessException() : FailChild(child, failure));
                 }
                 else
                 {
-                    InterruptNextInspection(devices, address: true);
+                    InterruptNextInspection(devices, failure, departing: change == "unknown" ? 0u : 12u);
                 }
             }
         };
@@ -927,18 +1093,85 @@ public sealed class RemovalTests
     }
 
     [Theory]
-    [InlineData("lock A")]
-    [InlineData("dismount A")]
-    [InlineData("offline A")]
-    [InlineData("remove 7")]
-    public void FailureAfterRecheckNeverReplaysTheCommand(string operation)
+    [InlineData("open 433")]
+    [InlineData("access denied")]
+    [InlineData("raw 55")]
+    [InlineData("wrapped 55")]
+    [InlineData("wrong child")]
+    public void UnrelatedErrorsAfterFlushCannotRequestRecovery(string scenario)
+    {
+        var devices = new Devices();
+        var error = new Win32Exception(NativeConstants.ERROR_DEV_NOT_EXIST);
+        var open = new NativeFileIO.RemovalChildOpenException(11, error);
+        devices.OnOperation = operation =>
+        {
+            if (operation == "flush A")
+            {
+                devices.OnInspect = () => _ = DeviceRemoval.ResolveDevicePath(7, [12u], child => scenario switch
+                {
+                    "open 433" => QueryChild(child, 0, 0, new Win32Exception(NativeConstants.ERROR_NO_SUCH_DEVICE)),
+                    "access denied" => QueryChild(child, 0, 0, new Win32Exception(NativeConstants.ERROR_ACCESS_DENIED)),
+                    "raw 55" => throw error,
+                    "wrapped 55" => throw new IOException("Unrelated lookup", open),
+                    "wrong child" => throw open,
+                    _ => throw new ArgumentOutOfRangeException(nameof(scenario))
+                });
+            }
+        };
+
+        Assert.Throws<IOException>(() => devices.RemoveDeviceSafe(7, allowDiscoveryRetry: true));
+        Assert.Equal(6, devices.Inspections);
+        Assert.Equal("flush A", devices.Calls.Last());
+        devices.AssertClosed();
+    }
+
+    [Theory]
+    [InlineData(ChildFailure.Property)]
+    [InlineData(ChildFailure.Open)]
+    [InlineData(ChildFailure.Address)]
+    public void DeniedLockAfterRecheckStillOffersOneBoundTarget(ChildFailure failure)
+    {
+        var devices = new Devices();
+        devices.OnOperation = operation =>
+        {
+            if (operation == "flush A")
+            {
+                InterruptNextInspection(devices, failure);
+            }
+            else if (operation == "lock A")
+            {
+                throw new Win32Exception(NativeConstants.ERROR_ACCESS_DENIED);
+            }
+        };
+
+        var denied = Assert.Throws<DeviceRemovalPreparationException>(() =>
+            devices.RemoveDeviceSafe(7, allowDiscoveryRetry: true));
+        Assert.Equal(DeviceRemovalRetryReason.VolumeLockDenied, denied.Reason);
+        Assert.Equal("A", denied.VolumeName);
+        Assert.Equal(["snapshot", "probe A", "state A", "open A", "filesystem A", "flush A", "lock A"], devices.Calls);
+        devices.AssertClosed();
+
+        devices.OnOperation = null;
+        devices.Calls.Clear();
+        devices.RetryDeviceRemoval(denied.Target, force: false);
+        Assert.Equal(["snapshot", "probe A", "state A", "open A", "filesystem A", "flush A", "lock A",
+                      "dismount A", "offline A", "remove 7"], devices.Calls);
+        devices.AssertClosed();
+    }
+
+    public static TheoryData<ChildFailure, string> CommandsAfterRecheck => ChildFailuresAt(
+        "lock A", "dismount A", "offline A", "remove 7");
+
+    [Theory]
+    [MemberData(nameof(CommandsAfterRecheck))]
+    public void FailureAfterRecheckNeverReplaysTheCommand(ChildFailure failure, string operation)
     {
         var devices = new Devices { Failure = operation };
         devices.OnOperation = action =>
         {
             if (action == "flush A")
             {
-                InterruptNextInspection(devices, address: false);
+                InterruptNextInspection(devices, failure);
             }
         };
 
@@ -2420,9 +2653,11 @@ public sealed class RemovalTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void MountRecheckSharesThePostFlushAllowance(bool alreadySpent)
+    [InlineData(true, ChildFailure.Address)]
+    [InlineData(false, ChildFailure.Address)]
+    [InlineData(true, ChildFailure.Open)]
+    [InlineData(false, ChildFailure.Open)]
+    public void MountRecheckSharesThePostFlushAllowance(bool alreadySpent, ChildFailure failure)
     {
         var devices = WithUnmountedFirstVolume();
         devices.OnOperation = action =>
@@ -2433,14 +2668,15 @@ public sealed class RemovalTests
             }
             else if (action == "flush A" || (alreadySpent && action == "flush B"))
             {
-                InterruptNextInspection(devices, address: action == "flush A");
+                InterruptNextInspection(devices, action == "flush A" ? failure : ChildFailure.Property);
             }
         };
 
         if (alreadySpent)
         {
             var error = Assert.Throws<IOException>(() => devices.RemoveDeviceSafe(7));
-            Assert.Equal(55, Assert.IsType<NativeFileIO.RemovalChildException>(error.InnerException).ScsiAddressError);
+            AssertChildFailure(error.InnerException, failure, 12);
+
             Assert.Equal("flush A", devices.Calls.Last());
         }
         else

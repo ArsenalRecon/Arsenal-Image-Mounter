@@ -509,12 +509,24 @@ public sealed class OverlayRemovalTests
         Assert.Empty(devices.Handles);
     }
 
-    [Fact]
-    public void ServiceKeepsOriginalAssignmentAfterFailedSaveAndCanRetry()
+    [Theory]
+    [InlineData(null)]
+    [InlineData(RemovalTests.ChildFailure.Property)]
+    [InlineData(RemovalTests.ChildFailure.Open)]
+    [InlineData(RemovalTests.ChildFailure.Address)]
+    public void ServiceKeepsOriginalAssignmentAfterFailedSaveAndCanRetry(RemovalTests.ChildFailure? failure)
     {
         using var driver = new Driver { Persistence = Result.Failed };
         var devices = SafeDisk(driver);
         devices.AddSecondVolume();
+        var interrupted = false;
+        devices.OnOperation = operation =>
+        {
+            if (operation == "flush B" && failure is { } cause)
+            {
+                RemovalTests.InterruptNextInspection(devices, cause, () => interrupted = true);
+            }
+        };
         using var service = new Service(devices);
         service.AcceptLegacyDevice(devices.Table.Submit(() => devices.Disk, default));
         var error = Assert.Throws<OverlayPersistenceException>(service.RemoveDeviceSafe);
@@ -524,11 +536,19 @@ public sealed class OverlayRemovalTests
         Assert.Equal(OverlayRemovalResult.NotSubmitted, error.RemovalResult);
         Assert.True(service.HasDiskDevice);
         Assert.True(driver.Owner!.IsClosed);
+        Assert.Equal(failure.HasValue, interrupted);
+        Assert.Single(devices.Calls, call => call == "flush B");
+        Assert.Single(devices.Calls, call => call == "lock B");
+        Assert.Single(devices.Calls, call => call == "dismount B");
+        Assert.Single(devices.Calls, call => call == "offline B");
+        Assert.Single(driver.Calls, call => call == "prepare");
         Assert.Equal(["online B", "online A"], devices.Calls.Where(call => call.StartsWith("online ", StringComparison.Ordinal)));
         Assert.DoesNotContain("commit", driver.Calls);
         Assert.DoesNotContain("remove 7", devices.Calls);
         Assert.Empty(devices.Offline);
+        devices.AssertClosed();
 
+        devices.OnOperation = null;
         driver.Persistence = Result.Prepared;
         service.RemoveDeviceSafe();
         Assert.False(service.HasDiskDevice);

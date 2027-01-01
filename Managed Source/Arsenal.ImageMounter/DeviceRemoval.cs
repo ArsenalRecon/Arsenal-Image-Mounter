@@ -265,8 +265,8 @@ internal abstract class DeviceRemoval
 
     // Only the first strict inspection of an unpublished assignment may wait for discovery.
     internal static bool IsDiscoveryPending(IOException error)
-        => error is MissingDriveNameException or NativeFileIO.RemovalChildOpenException
-            { InnerException: Win32Exception { NativeErrorCode: NativeConstants.ERROR_NO_SUCH_DEVICE } };
+        => error is MissingDriveNameException
+            or NativeFileIO.RemovalChildOpenException { OpenError: NativeConstants.ERROR_NO_SUCH_DEVICE };
 
     internal static RemovalPath ResolveDevicePath(uint number, IEnumerable<uint> children,
                                                   Func<uint, (string Path, SCSI_ADDRESS Address)> identify)
@@ -296,8 +296,7 @@ internal abstract class DeviceRemoval
 
         if (failures is [(var failedChild, var error)])
         {
-            if ((error is NativeFileIO.RemovalChildException failure && failure.Child == failedChild)
-                || (error is NativeFileIO.RemovalChildOpenException open && open.Child == failedChild))
+            if (error is NativeFileIO.RemovalChildFailure failure && failure.Child == failedChild)
             {
                 ExceptionDispatchInfo.Capture(error).Throw();
             }
@@ -323,7 +322,7 @@ internal abstract class DeviceRemoval
         // Shared by all volumes of this attempt. Both observations are from
         // successful assignment and disk checks on the same adapter.
         internal bool TryBeginRecheck(RemovalDisk disk, RemovalPath original, RemovalPath beforeFlush,
-                                      NativeFileIO.RemovalChildException failure)
+                                      NativeFileIO.RemovalChildFailure failure)
         {
             if (rechecked || !failure.Disappeared || string.IsNullOrWhiteSpace(disk.Serial)
                 || original.Child == 0 || string.IsNullOrWhiteSpace(original.NtPath) || beforeFlush != original
@@ -399,6 +398,7 @@ internal abstract class DeviceRemoval
         }
         catch (IOException first) when (assignment is not null && !string.IsNullOrWhiteSpace(disk.Serial)
             && first is ChildNotPresentException or NativeFileIO.VolumeNotPresentException
+                or NativeFileIO.RemovalChildOpenException { OpenError: NativeConstants.ERROR_DEV_NOT_EXIST }
                 or NativeFileIO.RemovalChildException { ScsiAddressError: NativeConstants.ERROR_DEV_NOT_EXIST })
         {
             // Restart only this read, before opening any preparation handles.
@@ -463,10 +463,10 @@ internal abstract class DeviceRemoval
     }
 
     private void RecheckBeforeLock(AdapterAssignments.Assignment assignment, RemovalDisk disk, RemovalPath original,
-                                   SafeFileHandle handle, DiskExtent[] extents, NativeFileIO.RemovalChildException first)
+                                   SafeFileHandle handle, DiskExtent[] extents, NativeFileIO.RemovalChildFailure first)
     {
         var number = assignment.Reply.DeviceNumber;
-        Trace.WriteLine($"Rechecking device {number:X6}, child {original.Child} after flush. {first}");
+        Trace.WriteLine($"Rechecking device {number:X6}, target child {original.Child} after flush. {first}");
         try
         {
             // Inspect starts a new strict walk at the adapter. A child number
@@ -483,8 +483,11 @@ internal abstract class DeviceRemoval
         {
             // Even a missing name on this walk is inconclusive. Keep both
             // causes without issuing a target for another attempt or force.
+            Trace.WriteLine($"Post-flush recheck of device {number:X6} failed. {failure}");
             throw new AggregateException(first, failure);
         }
+
+        Trace.WriteLine($"Post-flush recheck of device {number:X6} succeeded.");
     }
 
     internal PreparedVolumes AcquireVolumes(AdapterAssignments.Assignment assignment, RemovalDisk disk,
@@ -511,7 +514,7 @@ internal abstract class DeviceRemoval
                 {
                     _ = verify();
                 }
-                catch (NativeFileIO.RemovalChildException failure)
+                catch (NativeFileIO.RemovalChildFailure failure)
                     when (prepared.TryBeginRecheck(disk, original, beforeFlush, failure))
                 {
                     RecheckBeforeLock(assignment, disk, original, handle, extents, failure);

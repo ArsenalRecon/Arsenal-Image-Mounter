@@ -5323,34 +5323,39 @@ Currently, the following application has files open on this volume:
 
     // CONFIGRET and Win32 are different error domains. An open failure also
     // must not be mistaken for an error returned by IOCTL_SCSI_GET_ADDRESS.
-    internal sealed class RemovalChildException : IOException
+    internal abstract class RemovalChildFailure(uint child, string message, Win32Exception? error)
+        : IOException(message, error)
     {
-        internal uint Child { get; }
+        internal uint Child => child;
+        internal abstract bool Disappeared { get; }
+    }
+
+    internal sealed class RemovalChildException : RemovalChildFailure
+    {
         internal uint? PhysicalDeviceObjectStatus { get; }
         internal int? ScsiAddressError { get; }
 
-        internal bool Disappeared => PhysicalDeviceObjectStatus == CR_NO_SUCH_DEVNODE
+        internal override bool Disappeared => PhysicalDeviceObjectStatus == CR_NO_SUCH_DEVNODE
             || ScsiAddressError == NativeConstants.ERROR_DEV_NOT_EXIST;
 
         internal RemovalChildException(uint child, uint status)
-            : base($"Cannot resolve the physical device object for child {child}. CONFIGRET=0x{status:X}.")
+            : base(child, $"Cannot resolve the physical device object for child {child}. CONFIGRET=0x{status:X}.", null)
         {
-            Child = child;
             PhysicalDeviceObjectStatus = status;
         }
 
         internal RemovalChildException(uint child, Win32Exception error)
-            : base($"Cannot query the SCSI address of child {child}.", error)
+            : base(child, $"Cannot query the SCSI address of child {child}. Win32={error.NativeErrorCode}.", error)
         {
-            Child = child;
             ScsiAddressError = error.NativeErrorCode;
         }
     }
 
     internal sealed class RemovalChildOpenException(uint child, Win32Exception error)
-        : IOException($"Cannot open child {child} to query its SCSI address.", error)
+        : RemovalChildFailure(child, $"Cannot open child {child} to query its SCSI address. Win32={error.NativeErrorCode}.", error)
     {
-        internal uint Child => child;
+        internal int OpenError { get; } = error.NativeErrorCode;
+        internal override bool Disappeared => OpenError == NativeConstants.ERROR_DEV_NOT_EXIST;
     }
 
     internal delegate SCSI_ADDRESS? ReadScsiAddress(SafeFileHandle device, out int error);
@@ -5376,7 +5381,8 @@ Currently, the following application has files open on this volume:
         {
             device = open(path);
         }
-        catch (Win32Exception ex) when (ex.NativeErrorCode == NativeConstants.ERROR_NO_SUCH_DEVICE)
+        catch (Win32Exception ex) when (ex.NativeErrorCode is NativeConstants.ERROR_NO_SUCH_DEVICE
+            or NativeConstants.ERROR_DEV_NOT_EXIST)
         {
             throw new RemovalChildOpenException(devInst, ex);
         }
