@@ -44,6 +44,8 @@ From this directory run `bash tests/run.sh` on a Unix host with a C11 compiler, 
 
 The suite covers metadata, fixed and sparse writes, chain resolution, compaction, RAM accounting, request handling and the ordinary automatic reclamation worker. The compaction test reopens through the production chain reader using one parent link. This replaces the upstream test helper's dependency on a standalone user-mode reader. The tests use modeled storage and OS calls.
 
+The runner executes 125 cases. It runs the same 12 logical ZERO and eight private RAM compaction cases with automatic HOST reclamation off and on. The AIM profile also exercises seven HOST cases. The modeled RAM leaf must clear the NTFS properties inherited from the fixture's file opener so that writes use the private RAM path in both profiles.
+
 The separate [Windows NTFS experiment](tests/integration/ntfs_parent_invariants.c) creates disposable files below the current temporary directory. Compile with `cl /W4 /std:c11 tests\integration\ntfs_parent_invariants.c` from a developer prompt and run on disposable local NTFS storage. It observes file identity and sharing independently of the driver.
 
 For installed-driver verification use an isolated Windows VM, disposable images and matching symbols. Record loaded versions and hashes. Exercise service start and stop, direct and AIM mounts, read-only source preservation, writable detach and reopen, parent identity, logical ZERO, reclamation and private RAM lifetime under Driver Verifier. Keep signed package evidence separate from source and host-test results.

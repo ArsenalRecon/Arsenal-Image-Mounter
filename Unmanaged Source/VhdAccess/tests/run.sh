@@ -30,25 +30,25 @@ done
 ar rcs "$work/libtests.a" "$work"/*.o
 
 count=0
-run_suite() {
+run_cases() {
     local name=$1 test_case
     shift
-    local extra=()
-    if [[ $name == deferred_tail_worker ]]; then
-        extra=(-DVHD_KERNEL_AUTOMATIC_HOST_RECLAIM=1 -DFILE_SHRINK_TEST_CAPACITY=25165824
-               src/kernel/tail_maintenance.c)
-    fi
-    "$cc" "${flags[@]}" "tests/unit/${name}_tests.c" "${extra[@]}" "$work/libtests.a" -o "$work/$name"
     if (( $# == 0 )); then
         "$work/$name"
         ((count+=1))
     else
         for test_case in "$@"; do
+            printf 'Running %s.%s\n' "$name" "$test_case"
             "$work/$name" "$test_case"
             ((count+=1))
         done
     fi
     printf 'Passed %s\n' "$name"
+}
+
+run_suite() {
+    "$cc" "${flags[@]}" "tests/unit/${1}_tests.c" "$work/libtests.a" -o "$work/$1"
+    run_cases "$@"
 }
 
 run_suite metadata footer header malformed arithmetic layouts
@@ -64,5 +64,21 @@ run_suite zero_dispatch
 run_suite large_io_dispatch
 run_suite file_shrink admission success bounds failures pending allocation_disabled remote ordinary
 run_suite compaction_tail success noop recovery pins reopen failures persistence gates
-run_suite deferred_tail_worker host_{idle,logical,disabled,lifetime,failures,inventory,snapshot}
+
+# Keep the standalone default-off cases and exercise the same ZERO and RAM
+# operations with AIM's ordinary feature definitions on every linked source.
+worker=(tests/unit/deferred_tail_worker_tests.c src/kernel/tail_maintenance.c
+        -DFILE_SHRINK_TEST_CAPACITY=25165824)
+shared_cases=(discard_{unaligned,bounds,sparse,exclusions,native_failure,flush_failure,cancel,closing}
+              discard_{host_blocks,ram_blocks,block_interruptions,ram_edges}
+              ram_compact_{zero,write,failure,guards,snapshot,full_quota,quota_rejections,snapshot_cancel})
+"$cc" "${flags[@]}" -DVHD_KERNEL_TAIL_MAINTENANCE=0 tests/unit/kernel_tail_tests.c \
+    src/kernel/tail_maintenance.c "$work/libtests.a" -o "$work/kernel_tail"
+run_cases kernel_tail admission
+"$cc" "${flags[@]}" "${worker[@]}" "$work/libtests.a" -o "$work/worker_default"
+run_cases worker_default disabled "${shared_cases[@]}"
+
+"$cc" "${flags[@]}" -DVHD_KERNEL_AUTOMATIC_HOST_RECLAIM=1 -DVHD_KERNEL_TAIL_MAINTENANCE=0 \
+    -DVHD_DYNAMIC_IMAGE_ZERO_AWARE_FILE_WRITE=0 "${worker[@]}" "${sources[@]}" -o "$work/worker_aim"
+run_cases worker_aim host_{idle,logical,disabled,lifetime,failures,inventory,snapshot} "${shared_cases[@]}"
 printf 'Passed %d cases\n' "$count"

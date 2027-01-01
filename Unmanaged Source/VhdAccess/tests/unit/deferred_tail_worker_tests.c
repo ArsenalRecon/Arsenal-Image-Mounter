@@ -938,7 +938,10 @@ static void open_block_writer(enum backing_mode mode, uint32_t block, uint32_t c
     if (mode == volatile_ram || mode == resizable_ram) {
         vhd_kernel_chain *source = NULL; vhd_ro_member member; vhd_ro_chain_host host;
         CHECK(model_acquire(&writer.backing, capacity, 0, &source, &member, &host) == STATUS_SUCCESS);
-        /* The modeled private lower permits bounded append, as the RAM adapter does. */
+        /* model_acquire opens an NTFS file. The private AWEAlloc leaf is a
+         * separate volatile backing and must not select initialized HOST writes. */
+        writer.backing.exclusive_ntfs = FALSE;
+        writer.backing.plain_file = FALSE;
         writer.backing.append_ceiling = sizeof(bytes);
         writer.backing.storage.flush_scope = VHD_FLUSH_VOLATILE;
         private_ram.original_handle = writer.backing.handle;
@@ -948,6 +951,10 @@ static void open_block_writer(enum backing_mode mode, uint32_t block, uint32_t c
         }
         CHECK(vhd_kernel_writable_open_ram(&writer.backing, capacity, sizeof(bytes), &source,
             &member, &host, &writer.writable, &writer.image.info) == STATUS_SUCCESS && !source);
+#if VHD_KERNEL_AUTOMATIC_HOST_RECLAIM
+        CHECK(!vhd_kernel_writable_initialized_host(writer.writable));
+        CHECK(!vhd_kernel_writable_host_reclaim(writer.writable));
+#endif
         writer.ram = &private_ram;
     } else {
         CHECK(vhd_kernel_writable_open(&writer.backing, &path, capacity, mode == explicit_host,
