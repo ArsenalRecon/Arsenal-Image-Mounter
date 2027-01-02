@@ -434,3 +434,6 @@ KSTART_ROUTINE(IN PVOID StartContext);
 #ifndef _Inout_
 #define _Inout_
 #endif
+#ifndef _IRQL_requires_
+#define _IRQL_requires_(n)
+#endif
