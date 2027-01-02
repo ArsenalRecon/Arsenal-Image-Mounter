@@ -384,26 +384,12 @@ public static class DriverSetup
 
             for (var i = 0; i < removeDrivers.Length; i++)
             {
-                using var svc = NativeFileIO.UnsafeNativeMethods.OpenServiceW(scm, removeDrivers[i].AsRef(), 983103);
-
-                if (svc.IsInvalid)
-                {
-                    throw new Exception("OpenService", new Win32Exception());
-                }
-
-                NativeFileIO.UnsafeNativeMethods.DeleteService(svc);
+                RemoveService(scm, removeDrivers[i]);
             }
 
             for (var i = 0; i < removeServices.Length; i++)
             {
-                using var svc = NativeFileIO.UnsafeNativeMethods.OpenServiceW(scm, removeServices[i].AsRef(), 983103);
-
-                if (svc.IsInvalid)
-                {
-                    throw new Exception("OpenService", new Win32Exception());
-                }
-
-                NativeFileIO.UnsafeNativeMethods.DeleteService(svc);
+                RemoveService(scm, removeServices[i]);
             }
         }
 
@@ -426,6 +412,47 @@ public static class DriverSetup
                 File.Delete(serviceExeFile);
             }
         }
+    }
+
+    /// <summary>
+    /// Deletes a service if it exists. Setup does not install all of them on every platform, and
+    /// an earlier attempt to uninstall may have removed some of them.
+    /// </summary>
+    /// <param name="scm">Service control manager handle.</param>
+    /// <param name="serviceName">Name of service to delete.</param>
+    internal static void RemoveService(NativeFileIO.SafeServiceHandle scm, string serviceName)
+    {
+        using var svc = NativeFileIO.UnsafeNativeMethods.OpenServiceW(scm, serviceName.AsRef(), 983103);
+
+        if (svc.IsInvalid)
+        {
+            HandleRemoveError("OpenService", serviceName, new Win32Exception());
+            return;
+        }
+
+        DeleteService(svc, serviceName);
+    }
+
+    internal static void DeleteService(NativeFileIO.SafeServiceHandle svc, string serviceName)
+    {
+        if (!NativeFileIO.UnsafeNativeMethods.DeleteService(svc))
+        {
+            HandleRemoveError("DeleteService", serviceName, new Win32Exception());
+        }
+    }
+
+    /// <summary>
+    /// Ignores errors which mean that the service is already gone. Windows keeps a deleted service
+    /// until all handles to it are closed, and until then reports that it is marked for deletion.
+    /// </summary>
+    internal static void HandleRemoveError(string function, string serviceName, Win32Exception ex)
+    {
+        if ((uint)ex.NativeErrorCode is not (NativeConstants.ERROR_SERVICE_DOES_NOT_EXIST or NativeConstants.ERROR_SERVICE_MARKED_FOR_DELETE))
+        {
+            throw new Exception($"{function} failed for service '{serviceName}'", ex);
+        }
+
+        Trace.WriteLine($"{function} for service '{serviceName}': {ex.Message}");
     }
 
     private static void CheckCompatibility(IWin32Window ownerWindow)

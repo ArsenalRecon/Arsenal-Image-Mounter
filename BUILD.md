@@ -16,6 +16,10 @@ The solution also lists Win32, ARM and ARM64 configurations; check project mappi
 
 The earlier [How-to-build.md](How-to-build.md) documented Visual Studio 2017–2022 and WDK 7.0 build.exe support. WDK 7 source/build files remain relevant to some historical configurations; do not assume the old build instructions work unchanged with current SDKs, architectures or distribution tooling.
 
+### VhdAccess
+
+The [VhdAccess project](Unmanaged%20Source/VhdAccess/README.md) builds an unsigned native driver with v143 and matching SDK and WDK 10.0.26100.0 headers and libraries. Select `Release|x64` or `Release|ARM64` for this project. `msbld.cmd` builds both through the `Win8.1 Release` configuration, and the project's `bldfre.cmd` and `bldchk.cmd` sign and stage the results. The project directory contains the separate build, host-test and binary verification instructions.
+
 ## Managed source
 
 Use the .NET 11 SDK (and .NET 10 SDK/runtime where required), with Visual Studio/MSBuild support for Windows desktop and the .NET Framework 4.8 targeting pack. The [managed shared properties](Managed%20Source/Directory.Build.props) define defaults of net48, netstandard2.1, net10.0 and net11.0; individual projects may override them. Open [ArsenalImageMounter.slnx](Managed%20Source/ArsenalImageMounter.slnx) using a toolchain that understands SLNX. Documentation-generation projects may require additional tools.
@@ -28,6 +32,12 @@ dotnet build "Managed Source\Arsenal.ImageMounter\Arsenal.ImageMounter.csproj" -
 ```
 
 The API project restores DiscUtils and native support packages from NuGet. Ensure local native binaries/packages match the source being tested when changing interop. The solution includes setup tools, Windows GUI/service components and TestProject; use a Windows build host for these. Portable managed compilation does not imply driver or mount support on other platforms.
+
+The managed solution excludes the retired [MountTool sample](Managed%20Source/ArsenalImageMounterMountTool). [GUI Setup](Managed%20Source/ArsenalImageMounterGUISetup) embeds its own `EULA.txt` and the driver archive from `DriverSetup`. To check the setup project independently, run the following from the repository root.
+
+```bat
+dotnet build "Managed Source\ArsenalImageMounterGUISetup\ArsenalImageMounterGUISetup.vbproj" -c Release
+```
 
 ## Verification and release
 

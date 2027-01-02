@@ -637,6 +637,11 @@ public abstract class DevioServiceBase(IDevioProvider devioProvider, bool ownsPr
     /// </summary>
     /// <value>Path to write overlay image to pass to driver.</value>
     /// <returns>Path to write overlay image to pass to driver.</returns>
+    /// <remarks>
+    /// This path is ignored unless <see cref="DeviceFlags.WriteOverlay"/> is also set, either in <see cref="AdditionalFlags"/>
+    /// or in the flags for <see cref="StartServiceThreadAndMount(ScsiAdapter, DeviceFlags)"/>. The image itself needs to be
+    /// opened read-only. Without the flag there is no overlay, and changes go to the image itself if it is open for writing.
+    /// </remarks>
     public string? WriteOverlayImageName { get; set; }
 
     private uint diskDeviceNumber = uint.MaxValue;
