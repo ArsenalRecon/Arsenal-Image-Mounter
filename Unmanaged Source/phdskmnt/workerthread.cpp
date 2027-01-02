@@ -580,6 +580,15 @@ ImScsiDispatchUnmapDevice(
         return;
     }
 
+    // Retire the single cached transfer on the LU worker before UNMAP can
+    // change any range, including a prefix of a request that later fails.
+    // Keep the buffer for normal replacement or teardown.
+    KLOCK_QUEUE_HANDLE lock_handle;
+    KIRQL lowest_assumed_irql = PASSIVE_LEVEL;
+    ImScsiAcquireLock(&pLUExt->LastIoLock, &lock_handle, lowest_assumed_irql);
+    pLUExt->LastIoLength = 0;
+    ImScsiReleaseLock(&lock_handle, &lowest_assumed_irql);
+
     PUNMAP_LIST_HEADER list = (PUNMAP_LIST_HEADER)pSrb->DataBuffer;
     NTSTATUS status = STATUS_SUCCESS;
 

@@ -111,6 +111,8 @@ struct HW_LU_EXTENSION
     bool ReadOnly = false, SupportsUnmap = true, UseProxy = false, VMDisk = false;
     LIST_ENTRY RequestList;
     KSPIN_LOCK RequestListLock = 0;
+    KSPIN_LOCK LastIoLock = 0;
+    ULONG LastIoLength = 4096;
     ULONG FakeDiskSignature = 1;
     LARGE_INTEGER DiskSize{4096 * 512}, ImageOffset{512};
     HANDLE ImageFile = this;
@@ -313,6 +315,7 @@ public:
 };
 NTSTATUS ImScsiUnmapOrZeroProxy(int*, int, IO_STATUS_BLOCK* result, PKEVENT, USHORT count, DEVICE_DATA_SET_RANGE* ranges)
 {
+    REQUIRE(current->lu.LastIoLength == 0);
     REQUIRE(count == 3 && ranges[0].StartingOffset == 9 * 512 && ranges[0].LengthInBytes == 4 * 512);
     ++current->proxyCalls;
     result->Status = current->proxyStatus;
@@ -323,6 +326,7 @@ NTSTATUS ImScsiUnmapOrZeroProxy(int*, int, IO_STATUS_BLOCK* result, PKEVENT, USH
 NTSTATUS ZwFsControlFile(HANDLE file, HANDLE event, PVOID apc, PVOID context, IO_STATUS_BLOCK* status, ULONG code,
     const void* input, ULONG size, void* output, ULONG outputLength)
 {
+    REQUIRE(current->lu.LastIoLength == 0);
     REQUIRE(file == current->lu.ImageFile && event == nullptr && apc == nullptr && context == nullptr);
     REQUIRE(current->pendingStatus == nullptr && current->outstandingWork == 1);
     REQUIRE(code == FSCTL_SET_ZERO_DATA && size == sizeof(FILE_ZERO_DATA_INFORMATION));
@@ -351,6 +355,7 @@ NTSTATUS ZwFsControlFile(HANDLE file, HANDLE event, PVOID apc, PVOID context, IO
 }
 NTSTATUS ZwWaitForSingleObject(HANDLE file, BOOLEAN alertable, PLARGE_INTEGER timeout)
 {
+    REQUIRE(current->lu.LastIoLength == 0);
     REQUIRE(file == current->lu.ImageFile && !alertable && timeout == nullptr);
     REQUIRE(current->pendingStatus != nullptr && current->pendingInput != nullptr);
     REQUIRE(current->disposition.empty() && current->outstandingWork == 1);
@@ -381,6 +386,7 @@ void execute(const char* name, Scenario& scenario, bool expectedQueued)
     KIRQL irql = PASSIVE_LEVEL;
     ScsiOpUnmap(&scenario.hba, &scenario.lu, &scenario.srb, &result, &irql);
     REQUIRE((result == ResultQueued) == expectedQueued);
+    REQUIRE(scenario.lu.LastIoLength == 4096);
     REQUIRE(scenario.calls.empty() && scenario.disposition.empty());
     REQUIRE(scenario.outstandingWork == (expectedQueued ? 1u : 0u));
     if (expectedQueued)
