@@ -20,6 +20,15 @@ public class Win32API
         Assert.NotNull(target);
     }
 
+    /// <summary>Only a missing name means that the device does not exist.</summary>
+    [Fact]
+    public void TestDosDevice()
+    {
+        Assert.True(NativeFileIO.TestDosDevice("NUL"));
+        Assert.False(NativeFileIO.TestDosDevice("aim-missing"));
+        Assert.Throws<IOException>(() => NativeFileIO.TestDosDevice(@"aim-missing\name"));
+    }
+
     [Fact]
     public void EnumeratePhysicalDisks()
     {

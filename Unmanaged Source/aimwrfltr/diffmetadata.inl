@@ -282,7 +282,7 @@ AIMWrFltrCleanupDevice(IN PDEVICE_EXTENSION DeviceExtension)
         ASSERT(state.PreparationId);
         ObDereferenceObject(state.Owner);
     }
-    state = {};
+    RtlZeroMemory(&state, sizeof(state));
 
     NTSTATUS status = DeviceExtension->DiffInitializationError;
     if (DeviceExtension->DiffDeviceHandle == NULL && NT_SUCCESS(status))

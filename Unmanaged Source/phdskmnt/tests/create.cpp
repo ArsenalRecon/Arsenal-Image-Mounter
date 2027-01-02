@@ -26,6 +26,9 @@ static MP_WorkRtnParms work;
 static SCSI_REQUEST_BLOCK createSrb;
 alignas(SRB_IMSCSI_CREATE_DATA) static UCHAR createBuffer[sizeof(SRB_IMSCSI_CREATE_DATA)];
 static auto& packet = *reinterpret_cast<PSRB_IMSCSI_CREATE_DATA>(createBuffer);
+static auto& extend = *reinterpret_cast<PSRB_IMSCSI_EXTEND_DEVICE>(createBuffer);
+// Completion poisons the device number at the same location in either request.
+C_ASSERT(FIELD_OFFSET(SRB_IMSCSI_EXTEND_DEVICE, DeviceNumber) == FIELD_OFFSET(SRB_IMSCSI_CREATE_DATA, Fields.DeviceNumber));
 static PETHREAD caller = (PETHREAD)&createSrb;
 enum Fault { None, Duplicate, NoMemory, OpenFailed, StartFailed };
 static Fault fault;
@@ -36,7 +39,8 @@ static bool removing, completed, withdrawn, stoppedAdapter;
 static unsigned removals;
 static bool allocated;
 static HW_LU_EXTENSION existing;
-static bool locked, inlineWorker, ready, queued;
+static bool locked, inlineWorker, ready, queued, extending, serviced;
+static unsigned waits, cleanups;
 static int references;
 static NTSTATUS expectedStatus;
 static const UCHAR path = 2;
@@ -87,6 +91,15 @@ static void Notify(SCSI_NOTIFICATION_TYPE type, PVOID hba)
 static void Notify(SCSI_NOTIFICATION_TYPE type, PVOID hba, ULONG bus)
 {
     CHECK(!locked && hba == &adapter && type == BusChangeDetected);
+    if (extending)
+    {
+        // The SRB may already be back with the port. Its path must not be reread.
+        if (bus != path)
+            printf("Extend BusChangeDetected path=%lu completed=%d\n", bus, completed);
+        CHECK(!stoppedAdapter && bus == path);
+        Record(Change);
+        return;
+    }
     CHECK(!completed && !stoppedAdapter && bus == path);
     if (removing)
     {
@@ -133,26 +146,37 @@ static void Notify(SCSI_NOTIFICATION_TYPE type, PVOID hba, PSCSI_REQUEST_BLOCK s
 
 pMP_WorkRtnParms ImScsiCreateWorkItem(pHW_HBA_EXT hba, pHW_LU_EXTENSION device, PSCSI_REQUEST_BLOCK srb)
 {
-    CHECK(!device && !queued);
+    CHECK(device == (extending ? &lu : NULL) && !queued);
     work.pHBAExt = hba;
+    work.pLUExt = device;
     work.pSrb = srb;
     return &work;
 }
 
+// Select the queue and event as the scheduler in phdskmnt.cpp does. Creates have
+// no device yet and use the global worker. Other work uses the device's worker.
 void ImScsiScheduleWorkItem(pMP_WorkRtnParms item, PKIRQL)
 {
-    CHECK(item == &work && packet.SrbIoControl.ReturnCode == STATUS_PENDING);
+    pHW_LU_EXTENSION device = item->pLUExt;
+    CHECK(item == &work && (extending || packet.SrbIoControl.ReturnCode == STATUS_PENDING));
     Record(Queue);
     queued = true;
-    InsertTailList(&driver.RequestList, &item->RequestListEntry);
+    InsertTailList(device ? &device->RequestList : &driver.RequestList, &item->RequestListEntry);
+    (device ? device->RequestEvent : driver.RequestEvent).Header.SignalState = 1;
     if (scenario == Shutdown)
         driver.StopWorker.Header.SignalState = 1;
     if (inlineWorker)
-        ImScsiWorkerThread(NULL);
+        ImScsiWorkerThread(device);
 }
 
 UCHAR ScsiGetLUExtension(pHW_HBA_EXT, pHW_LU_EXTENSION* device, UCHAR bus, UCHAR, UCHAR, PKIRQL)
 {
+    if (extending)
+    {
+        CHECK(bus == path);
+        *device = &lu;
+        return SRB_STATUS_SUCCESS;
+    }
     // Force automatic selection onto a nonzero bus.
     if (bus < path)
     {
@@ -202,6 +226,16 @@ NTSTATUS ImScsiInitializeLU(pHW_LU_EXTENSION device, PSRB_IMSCSI_CREATE_DATA dat
 void ImScsiCleanupLU(pHW_LU_EXTENSION device, PKIRQL)
 {
     CHECK(device == &lu && !locked);
+    if (extending)
+    {
+        // The device's worker cleans up on exit, and the global worker then
+        // frees the device. The submitting thread must not read it any more.
+        CHECK(serviced && IsListEmpty(&device->RequestList));
+        CHECK(device->StopThread.Header.SignalState && !driver.StopWorker.Header.SignalState);
+        device->DeviceNumber.PathId = 0xff;
+        ++cleanups;
+        return;
+    }
     CHECK(allocated);
     RemoveEntryList(&device->List);
     device->ImageFile = NULL;
@@ -220,11 +254,20 @@ static PVOID AllocateMock(POOL_TYPE, SIZE_T bytes, ULONG)
     return &lu;
 }
 
+// The worker is done with its request. End the global worker at the next empty
+// queue. A device's worker goes on to its idle wait instead.
+static void Serviced()
+{
+    serviced = true;
+    if (!extending)
+        driver.StopWorker.Header.SignalState = 1;
+}
+
 static void FreeMock(PVOID p)
 {
     CHECK(p == &work && queued);
     queued = false;
-    driver.StopWorker.Header.SignalState = 1;
+    Serviced();
 }
 
 static void AcquireMockLock(PKSPIN_LOCK spin)
@@ -232,6 +275,11 @@ static void AcquireMockLock(PKSPIN_LOCK spin)
     CHECK(!locked);
     if (spin == &adapter.LUListLock)
         CHECK(!stoppedAdapter);
+    // Creates belong to the global queue and extends to the device's queue.
+    if (spin == &driver.RequestListLock)
+        CHECK(!extending);
+    if (spin == &lu.RequestListLock)
+        CHECK(extending);
     locked = true;
 }
 
@@ -251,7 +299,38 @@ template<class... Args> static NTSTATUS Unexpected(Args&&...)
     return unexpectedStatus;
 }
 
-// The worker exits when it returns to an empty queue. No actual kernel threads or I/O.
+// A caller below DISPATCH_LEVEL waits for the worker. Run a held work item here,
+// so that it also completes the SRB before the caller resumes.
+template<class... Args> static NTSTATUS Wait(PVOID object, Args&&...)
+{
+    if (!extending)
+        return Unexpected();
+    ++waits;
+    if (queued)
+        ImScsiWorkerThread(&lu);
+    CHECK(static_cast<PKEVENT>(object)->Header.SignalState);
+    return STATUS_SUCCESS;
+}
+
+// The worker found its queue empty. Only a device's worker gets this far here.
+template<class... Args> static NTSTATUS Idle(ULONG count, PVOID* objects, Args&&...)
+{
+    CHECK(extending && !locked && count == 2);
+    CHECK(objects[0] == &lu.RequestEvent && objects[1] == &driver.StopWorker);
+    if (lu.RequestEvent.Header.SignalState)
+    {
+        // Still set from scheduling. The wait returns and resets it.
+        lu.RequestEvent.Header.SignalState = 0;
+        return STATUS_SUCCESS;
+    }
+    // A real worker would block here until the next request. Stop it the way a
+    // device removal does, to return control to the test.
+    CHECK(serviced);
+    lu.StopThread.Header.SignalState = 1;
+    return STATUS_SUCCESS;
+}
+
+// Each call runs one worker until it exits. No actual kernel threads or I/O.
 #undef ImScsiAcquireLock
 #undef ImScsiReleaseLock
 #undef ObReferenceObject
@@ -271,19 +350,19 @@ static volatile KIRQL portIrql = DISPATCH_LEVEL;
 #define KeReadStateEvent(e) ((e)->Header.SignalState)
 #define KeSetEvent(e, inc, wait) ((e)->Header.SignalState = 1)
 #define KeSetPriorityThread(t, priority) ((void)0)
-#define PsTerminateSystemThread(status) CHECK(IsListEmpty(&driver.RequestList))
-#define KeWaitForMultipleObjects Unexpected
-#define KeWaitForSingleObject Unexpected
+#define PsTerminateSystemThread(status) CHECK(IsListEmpty(extending ? &lu.RequestList : &driver.RequestList))
+#define KeWaitForMultipleObjects Idle
+#define KeWaitForSingleObject Wait
 #define DbgPrint(...) ((void)0)
 #ifdef USE_STORPORT
 #define StorPortNotification Notify
 #else
-// The global worker posts to the response queue. Drive its timer callback separately.
+// Either worker posts to the response queue. Drive its timer callback separately.
 static NTSTATUS Post(PIRP, pMP_WorkRtnParms item, PKIRQL)
 {
     CHECK(item == &work && queued && !locked);
     InsertTailList(&driver.ResponseList, &item->ResponseListEntry);
-    driver.StopWorker.Header.SignalState = 1;
+    Serviced();
     return STATUS_SUCCESS;
 }
 #define ImScsiGetControllerObject() ((void)0)
@@ -317,9 +396,9 @@ static void Run(bool immediate, bool overlay, Fault failure, NTSTATUS status, In
 {
     stepCount = 0;
     removals = 0;
-    completed = withdrawn = stoppedAdapter = false;
+    completed = withdrawn = stoppedAdapter = serviced = false;
     scenario = interleave;
-    driver.StopWorker.Header.SignalState = 0;
+    driver.StopWorker.Header.SignalState = driver.RequestEvent.Header.SignalState = 0;
     ready = false;
     expectedStatus = status;
     fault = failure;
@@ -375,6 +454,7 @@ static void Run(bool immediate, bool overlay, Fault failure, NTSTATUS status, In
     const bool removed = scenario == StopDuringInit || scenario == StopOnNotice || scenario == ReuseAddress;
     CHECK(removals == (removed ? 1u : 0u));
     CHECK(!locked && !queued && !references && IsListEmpty(&driver.RequestList));
+    CHECK(driver.RequestEvent.Header.SignalState);
     CHECK(steps[0] == Queue);
     if (failure == Duplicate || failure == NoMemory)
     {
@@ -406,6 +486,73 @@ static void Run(bool immediate, bool overlay, Fault failure, NTSTATUS status, In
     CHECK(!sibling.StopThread.Header.SignalState && sibling.DeviceNumber.PathId == path + 1);
     RemoveEntryList(&sibling.List);
     CHECK(IsListEmpty(&adapter.LUList) && !allocated && !lu.ImageFile && !lu.WriteOverlay && !lu.WorkerThread);
+}
+
+static void Extend(bool immediate, KIRQL callerIrql)
+{
+    const LONGLONG size = 1 << 20;
+    stepCount = waits = cleanups = 0;
+    completed = stoppedAdapter = serviced = false;
+    scenario = Normal;
+    expectedStatus = STATUS_SUCCESS;
+    inlineWorker = immediate;
+    extending = true;
+    portIrql = callerIrql;
+    driver.StopWorker.Header.SignalState = driver.RequestEvent.Header.SignalState = 0;
+    InitializeListHead(&driver.RequestList);
+#ifdef USE_SCSIPORT
+    InitializeListHead(&driver.ResponseList);
+    adapter.WorkItems = 1;
+#endif
+    work = {};
+    createSrb = {};
+    // An idle device, with its queue, lock and events as ImScsiCreateLU leaves them.
+    RtlZeroMemory(&lu, sizeof(lu));
+    KeInitializeEvent(&lu.StopThread, NotificationEvent, FALSE);
+    KeInitializeSpinLock(&lu.RequestListLock);
+    InitializeListHead(&lu.RequestList);
+    KeInitializeEvent(&lu.RequestEvent, SynchronizationEvent, FALSE);
+    lu.pHBAExt = &adapter;
+    lu.DeviceNumber.PathId = path;
+    // A proxy device accepts the new size without backing file I/O.
+    lu.UseProxy = TRUE;
+    lu.DiskSize.QuadPart = size;
+    RtlZeroMemory(createBuffer, sizeof(createBuffer));
+    ImScsiInitializeSrbIoBlock(&extend.SrbIoControl, sizeof(extend), SMP_IMSCSI_EXTEND_DEVICE, 30);
+    extend.DeviceNumber.PathId = path;
+    extend.ExtendSize.QuadPart = size;
+    createSrb.DataBuffer = &extend;
+    createSrb.DataTransferLength = sizeof(extend);
+    createSrb.Function = SRB_FUNCTION_IO_CONTROL;
+    KIRQL irql = callerIrql;
+    ResultType result = ResultDone;
+    ScsiIoControl(&adapter, &createSrb, &result, &irql);
+    CHECK(result == ResultQueued);
+    const bool waiting = callerIrql < DISPATCH_LEVEL;
+    CHECK(waits == (waiting ? 1u : 0u));
+    if (!immediate && !waiting)
+    {
+        CHECK(queued && !completed && !serviced);
+        CHECK(lu.RequestList.Flink == &work.RequestListEntry && lu.RequestEvent.Header.SignalState);
+        ImScsiWorkerThread(&lu);
+    }
+    bool late = immediate || waiting;
+#ifdef USE_SCSIPORT
+    draining = true;
+    CHECK(ImScsiCompletePendingSrbs(&adapter, &irql) == 0);
+    draining = false;
+    // StartIo and the timer are serialized, so the SRB outlives the notification.
+    late = false;
+#endif
+    CHECK(stepCount == 3 && steps[0] == Queue);
+    CHECK(steps[1] == (late ? Complete : Change) && steps[2] == (late ? Change : Complete));
+    CHECK(!unexpectedCalls && completed && !queued && !locked);
+    // The device's worker did all of this. The global one was never involved.
+    CHECK(cleanups == 1 && IsListEmpty(&lu.RequestList) && IsListEmpty(&driver.RequestList));
+    CHECK(!driver.RequestEvent.Header.SignalState && !driver.StopWorker.Header.SignalState);
+    CHECK(lu.DiskSize.QuadPart == 2 * size);
+    extending = false;
+    portIrql = DISPATCH_LEVEL;
 }
 
 #ifdef USE_SCSIPORT
@@ -450,12 +597,17 @@ int main()
         Run(immediate, overlay, OpenFailed, STATUS_OBJECT_NAME_NOT_FOUND);
         Run(immediate, overlay, StartFailed, STATUS_INSUFFICIENT_RESOURCES);
     }
+    Extend(false, DISPATCH_LEVEL);
+    Extend(true, DISPATCH_LEVEL);
 #ifdef USE_SCSIPORT
     OtherResponse(SRB_FUNCTION_IO_CONTROL);
     OtherResponse(SRB_FUNCTION_EXECUTE_SCSI);
-    puts("PASS SCSIport: 36 create cases and 2 other responses");
+    puts("PASS SCSIport: 36 create cases, 2 extend cases and 2 other responses");
 #else
-    puts("PASS Storport: 36 create cases");
+    // Only Storport can submit below DISPATCH_LEVEL.
+    Extend(false, PASSIVE_LEVEL);
+    Extend(true, PASSIVE_LEVEL);
+    puts("PASS Storport: 36 create cases and 4 extend cases");
 #endif
     return 0;
 }

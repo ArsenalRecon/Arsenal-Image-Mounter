@@ -2,6 +2,12 @@ setlocal
 
 @echo on
 
+rem A previous build may have left VhdAccess in the Win7 package.
+for %%f in (VhdAccess.sys VhdAccess.pdb) do if exist "..\dist\%1\Win7\x64\%%f" (
+  echo Remove stale ..\dist\%1\Win7\x64\%%f before building catalogs. 1>&2
+  exit /b 1
+)
+
 set WORKDIR=%CD%
 
 set SIGNTOOL="C:\Program Files (x86)\Windows Kits\10\bin\x64\signtool.exe" sign /a /n "Arsenal Consulting, Inc." /d "Arsenal Image Mounter Miniport" /du "http://arsenalrecon.com" /ac "..\GlobalSign Root CA.crt" /fd SHA256 /td sha256 /tr "http://rfc3161timestamp.globalsign.com/advanced"

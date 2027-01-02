@@ -1,5 +1,15 @@
-Arsenal-Image-Mounter
-=====================
+# MountTool (retired)
+
+MountTool was a proof of concept for mounting disk images with the AIM APIs. The repository no longer distributes `ArsenalImageMounterMountTool.exe`. The [source](../Managed%20Source/ArsenalImageMounterMountTool) and screenshots remain here for historical reference.
+
+For the current graphical application, see [Arsenal Image Mounter](https://arsenalrecon.com/weapons/image-mounter/). To install the drivers separately, see [DriverSetup](../DriverSetup).
+
+## Historical screenshots
+
+- [MountTool on Windows 8](Screenshot_Windows_8.png)
+- [Disk signature conflict](Screenshot_signature_conflict.png)
+
+## About Arsenal Image Mounter
 
 Arsenal Image Mounter mounts the contents of disk images as complete disks in Microsoft Windows. Arsenal Image Mounter includes a virtual SCSI adapter (via a unique Storport miniport driver) which allows users to benefit from disk-specific features in Windows like integration with Disk Manager, access to Volume Shadow Copies, and more. As far as Windows is concerned, the contents of disk images mounted by Arsenal Image Mounter are “real” SCSI disks.
 
@@ -22,13 +32,3 @@ We chose a dual-license for Arsenal Image Mounter (more specifically, Arsenal Im
 Arsenal Consulting, Inc. (d/b/a Arsenal Recon) retains the copyright to Arsenal Image Mounter, including the Arsenal Image Mounter source code and APIs, being made available under terms of the Affero General Public License v3. Arsenal Image Mounter source code and APIs may be used in projects that are licensed so as to be compatible with AGPL v3. If your project is not licensed under an AGPL v3 compatible license and you would like to use Arsenal Image Mounter source code and/or APIs, contact us to obtain alternative licensing.
 
 Contributors to Arsenal Image Mounter must sign the Arsenal Contributor Agreement ("ACA"). The ACA gives Arsenal and the contributor joint copyright interests in the source code.
-
-Folder Specific Information
-----------------------------
-
-ArsenalImageMounterMountTool.exe - Compiled, ready-to-run, one-piece (with the exception of libewf) simple GUI mount tool. Installs necessary driver components if not already installed.  Complete functionality is available when run on Windows 8, but all basic functionality exists when run on Windows 7.  This mount tool application is primarily intended to show what the Arsenal Image Mounter source code can be used for. libewf and zlib binaries (to facilitate EnCase/EWF image mounting) are being included with MountTool under their respective licenses - see lgpl-3.0.txt and zlib license.txt.
-
-ArsenalImageMounterControl.exe - Provides command line access to basic Arsenal Image Mounter features.
-
-Screenshot.png - Example of MountTool's disk signature collision reporting and remediation.  Note - remediation only available in read/write mode.
-
