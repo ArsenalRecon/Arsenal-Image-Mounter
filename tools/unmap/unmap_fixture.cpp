@@ -53,6 +53,7 @@ constexpr LONGLONG MAXLONGLONG = INT64_MAX;
 constexpr NTSTATUS STATUS_SUCCESS = 0x00000000, STATUS_PENDING = 0x00000103;
 constexpr NTSTATUS STATUS_UNSUCCESSFUL = static_cast<NTSTATUS>(0xc0000001);
 constexpr NTSTATUS STATUS_INVALID_DEVICE_REQUEST = static_cast<NTSTATUS>(0xc0000010);
+constexpr NTSTATUS STATUS_NOT_IMPLEMENTED = static_cast<NTSTATUS>(0xc0000002);
 constexpr NTSTATUS STATUS_NOT_SUPPORTED = static_cast<NTSTATUS>(0xc00000bb);
 constexpr NTSTATUS STATUS_DEVICE_NOT_READY = static_cast<NTSTATUS>(0xc00000a3);
 constexpr NTSTATUS STATUS_MEDIA_WRITE_PROTECTED = static_cast<NTSTATUS>(0xc00000a2);
@@ -70,7 +71,7 @@ constexpr UCHAR SCSI_SENSE_NOT_READY = 2, SCSI_SENSE_HARDWARE_ERROR = 4;
 constexpr UCHAR SCSI_SENSE_ILLEGAL_REQUEST = 5, SCSI_SENSE_DATA_PROTECT = 7;
 constexpr UCHAR SCSI_SENSE_ABORTED_COMMAND = 0x0b, SCSI_SENSE_ERRORCODE_FIXED_CURRENT = 0x70;
 constexpr UCHAR SCSI_ADSENSE_LUN_NOT_READY = 0x04, SCSI_SENSEQ_BECOMING_READY = 1;
-constexpr UCHAR SCSI_ADSENSE_NO_SENSE = 0, SCSI_ADSENSE_ILLEGAL_COMMAND = 0x20;
+constexpr UCHAR SCSI_ADSENSE_NO_SENSE = 0;
 constexpr UCHAR SCSI_ADSENSE_ILLEGAL_BLOCK = 0x21, SCSI_ADSENSE_WRITE_PROTECT = 0x27;
 constexpr UCHAR SCSI_ADSENSE_INTERNAL_TARGET_FAILURE = 0x44;
 constexpr int SRB_FUNCTION_EXECUTE_SCSI = 0, SRB_FUNCTION_IO_CONTROL = 2;
@@ -424,7 +425,7 @@ int main()
     }
     {
         Scenario scenario;
-        scenario.lowerResults = {{STATUS_INVALID_BUFFER_SIZE, STATUS_SUCCESS}};
+        scenario.lowerResults = {{STATUS_IO_DEVICE_ERROR, STATUS_SUCCESS}};
         execute("first lower failure", scenario, true);
         verifyFailure(scenario, SRB_STATUS_ERROR, SCSI_SENSE_HARDWARE_ERROR, SCSI_ADSENSE_INTERNAL_TARGET_FAILURE, 1, 0);
     }
@@ -472,11 +473,23 @@ int main()
         verifyFailure(scenario, SRB_STATUS_ERROR, SCSI_SENSE_HARDWARE_ERROR, SCSI_ADSENSE_INTERNAL_TARGET_FAILURE, 1, 1);
         REQUIRE(scenario.waits == 1);
     }
+    for (NTSTATUS declined : {STATUS_INVALID_DEVICE_REQUEST, STATUS_NOT_SUPPORTED, STATUS_NOT_IMPLEMENTED,
+        STATUS_INVALID_BUFFER_SIZE})
     {
-        Scenario scenario;
-        scenario.lowerResults = {{STATUS_INVALID_DEVICE_REQUEST, STATUS_SUCCESS}};
-        execute("lower unsupported operation", scenario, true);
-        verifyFailure(scenario, SRB_STATUS_ERROR, SCSI_SENSE_ILLEGAL_REQUEST, SCSI_ADSENSE_ILLEGAL_COMMAND, 1, 0);
+        {
+            Scenario scenario;
+            scenario.lowerResults = {{declined, STATUS_SUCCESS}};
+            execute("request declined by the backing store", scenario, true);
+            verifySuccess(scenario, 1, 0);
+            REQUIRE(reinterpret_cast<const UCHAR*>(&scenario.sense)[0] == 0xa5);
+        }
+        {
+            Scenario scenario;
+            scenario.lowerResults = {{STATUS_SUCCESS, STATUS_SUCCESS}, {STATUS_PENDING, declined}};
+            execute("request declined after an applied prefix and a wait", scenario, true);
+            verifySuccess(scenario, 2, 1);
+            REQUIRE(scenario.waits == 1);
+        }
     }
     {
         Scenario scenario;
@@ -601,5 +614,5 @@ int main()
         verifySuccess(scenario, 0, 0);
         REQUIRE(scenario.proxyCalls == 1);
     }
-    std::puts("PASS: 26 modeled UNMAP cases through actual admission, worker, sense and Storport completion");
+    std::puts("PASS: 33 modeled UNMAP cases through actual admission, worker, sense and Storport completion");
 }

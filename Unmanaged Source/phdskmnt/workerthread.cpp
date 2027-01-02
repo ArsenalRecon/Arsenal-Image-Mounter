@@ -502,6 +502,25 @@ __in pMP_WorkRtnParms        pWkRtnParms
 
 }                                                     // End ImScsiDispatchWork().
 
+// Returns TRUE if the backing store declined the request, as opposed to failing to carry it out.
+static BOOLEAN
+ImScsiIsZeroDataDeclined(NTSTATUS status)
+{
+    switch (status)
+    {
+    // No support for FSCTL_SET_ZERO_DATA, for example on FAT and exFAT volumes and some file servers.
+    case STATUS_INVALID_DEVICE_REQUEST:
+    case STATUS_NOT_SUPPORTED:
+    case STATUS_NOT_IMPLEMENTED:
+    // VhdAccess limits requests to 1 MB for fixed and differencing images, and for some dynamic images.
+    case STATUS_INVALID_BUFFER_SIZE:
+        return TRUE;
+
+    default:
+        return FALSE;
+    }
+}
+
 static VOID
 ImScsiSetUnmapFailure(PSCSI_REQUEST_BLOCK pSrb, NTSTATUS status)
 {
@@ -525,12 +544,6 @@ ImScsiSetUnmapFailure(PSCSI_REQUEST_BLOCK pSrb, NTSTATUS status)
     case STATUS_DEVICE_NOT_READY:
         senseKey = SCSI_SENSE_NOT_READY;
         senseCode = SCSI_ADSENSE_LUN_NOT_READY;
-        break;
-
-    case STATUS_INVALID_DEVICE_REQUEST:
-    case STATUS_NOT_SUPPORTED:
-        senseKey = SCSI_SENSE_ILLEGAL_REQUEST;
-        senseCode = SCSI_ADSENSE_ILLEGAL_COMMAND;
         break;
     }
 
@@ -657,6 +670,13 @@ ImScsiDispatchUnmapDevice(
             }
 
             KdPrint((__FUNCTION__ ": FSCTL_SET_ZERO_DATA result: 0x%#X\n", status));
+
+            if (ImScsiIsZeroDataDeclined(status))
+            {
+                // A device is allowed to ignore UNMAP and leave the blocks as they are. An error
+                // here could look like a failing disk, when the data is not affected at all.
+                break;
+            }
 
             if (status == STATUS_PENDING || !NT_SUCCESS(status))
             {
