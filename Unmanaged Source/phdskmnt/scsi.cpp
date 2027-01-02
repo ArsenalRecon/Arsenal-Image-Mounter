@@ -1624,7 +1624,7 @@ __in __deref PSCSI_REQUEST_BLOCK  pSrb
         if ((LONG)pSrb->DataTransferLength >= FIELD_OFFSET(READ_CAPACITY16_DATA, Reserved3))
         {
             readCapacity16->LBPME = pLUExt->SupportsUnmap;
-            readCapacity16->LBPRZ = pLUExt->SupportsUnmap;
+            readCapacity16->LBPRZ = 0; // As in VPD B2, UNMAP support does not guarantee zero reads.
         }
     }
 

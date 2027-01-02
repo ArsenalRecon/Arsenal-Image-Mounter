@@ -104,3 +104,15 @@ Differences from the driver:
 The test uses WDK types on x64 for both models. Build the actual legacy
 driver with the Windows XP x86 WDK configuration separately. Live PnP,
 kernel scheduling and release qualification require separate verification.
+
+## Logical block provisioning tests
+
+Run `& '.\Unmanaged Source\phdskmnt\tests\Test-Provisioning.ps1'` from the
+same developer PowerShell. The script compiles the miniport's VPD and
+capacity handlers with the WDK headers for both port models. It checks
+the response bytes for 512-byte and 4096-byte sectors, including short
+READ CAPACITY (16) buffers and unchanged READ CAPACITY (10) geometry.
+
+UNMAP support controls LBPU and LBPME. Neither response promises zero
+reads from deallocated blocks. These tests cover capability reporting.
+The separate `tools/unmap/test_unmap.py` fixture exercises UNMAP processing.
