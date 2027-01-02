@@ -20,6 +20,7 @@ using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace Arsenal.ImageMounter.Devio.Server.Services;
 
@@ -35,7 +36,29 @@ public class DevioTcpService : DevioServiceBase
     /// </summary>
     public IPEndPoint ListenEndPoint { get; }
 
-    private Action? internalShutdownRequestAction;
+    private readonly object socketGate = new();
+    private TcpListener? accepting;
+    private Socket? active;
+    private volatile bool stopping;
+    private Thread? worker;
+    private TaskCompletionSource<bool>? completion;
+    private bool disposalQueued;
+    private bool starting;
+
+    public override bool StartServiceThread()
+    {
+        lock (socketGate)
+        {
+            if (starting || stopping || completion is not null)
+            {
+                return false;
+            }
+
+            starting = true;
+        }
+
+        return base.StartServiceThread() && !stopping;
+    }
 
     private string? clientName;
 
@@ -79,6 +102,39 @@ public class DevioTcpService : DevioServiceBase
     /// </summary>
     public override void RunService()
     {
+        lock (socketGate)
+        {
+            if (stopping)
+            {
+                return;
+            }
+
+            if (completion is not null || starting && Thread.CurrentThread != ServiceThread)
+            {
+                throw new InvalidOperationException("TCP service already running.");
+            }
+
+            worker = Thread.CurrentThread;
+            completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        try
+        {
+            Serve();
+        }
+        finally
+        {
+            lock (socketGate)
+            {
+                stopping = true;
+                worker = null;
+                completion.TrySetResult(true);
+            }
+        }
+    }
+
+    private void Serve()
+    {
         byte[]? managedBuffer = null;
         TcpListener? listener = null;
 
@@ -95,51 +151,46 @@ public class DevioTcpService : DevioServiceBase
             }
             catch (Exception ex)
             {
+                listener.Stop();
                 Trace.WriteLine($"Listen failed: {ex}");
                 Exception = new Exception("Listen failed on tcp port", ex);
                 OnServiceInitFailed(EventArgs.Empty);
                 return;
             }
 
-            Trace.WriteLine("Raising service ready event.");
+            bool cancelled;
+            lock (socketGate)
+            {
+                cancelled = stopping;
+                if (!cancelled)
+                {
+                    ListenEndPoint.Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                    accepting = listener;
+                }
+            }
+
+            if (cancelled)
+            {
+                listener.Stop();
+                return;
+            }
+
+            if (stopping)
+            {
+                return;
+            }
+
             OnServiceReady(EventArgs.Empty);
-
-            StopServiceThread += (sender, e) => EmergencyStopServiceThread();
-
-            var stopServiceThreadHandler = new EventHandler((sender, e) => listener.Stop());
-
-            StopServiceThread += stopServiceThreadHandler;
 
             do
             {
-                Socket tcpSocket;
-
-                try
+                if (stopping)
                 {
-                    tcpSocket = listener.AcceptSocket();
-                    tcpSocket.NoDelay = true;
-                }
-                catch (SocketException ex)
-                when (ex.ErrorCode is NativeConstants.WSAEINTR or NativeConstants.EINTR)
-                {
-                    Trace.WriteLine($"TCP listener stopped.");
                     return;
                 }
-                catch (Exception ex)
-                {
-                    Trace.WriteLine($"TCP listener failed: {ex}");
-                    return;
-                }
-                finally
-                {
-                    if (!Persistent)
-                    {
-                        listener.Stop();
-                        listener = null;
-                        StopServiceThread -= stopServiceThreadHandler;
-                    }
-                }
 
+                using var tcpSocket = listener.AcceptSocket();
+                tcpSocket.NoDelay = true;
                 var remoteEndPoint = tcpSocket.RemoteEndPoint;
 
                 clientName = remoteEndPoint?.ToString();
@@ -148,73 +199,115 @@ public class DevioTcpService : DevioServiceBase
 
                 using var tcpStream = new NetworkStream(tcpSocket, ownsSocket: true);
                 using var outBuffer = new MemoryStream();
-
-                internalShutdownRequestAction = () =>
+                lock (socketGate)
                 {
-                    try
+                    if (stopping)
                     {
-                        tcpStream.Dispose();
-                    }
-                    catch { }
-                };
-
-                OnClientConnected(EventArgs.Empty);
-
-                for (bool closing = false; !closing; )
-                {
-                    IMDPROXY_REQ requestCode;
-
-                    try
-                    {
-                        requestCode = tcpStream.Read<IMDPROXY_REQ>();
-                    }
-                    catch (SocketException ex)
-                    when (ex.ErrorCode is NativeConstants.WSAECONNRESET or NativeConstants.ECONNRESET)
-                    {
-                        Trace.WriteLine("Connection reset by client.");
-                        break;
-                    }
-                    catch (EndOfStreamException)
-                    {
-                        Trace.WriteLine("Connection closed.");
-                        break;
+                        return;
                     }
 
-                    // Trace.WriteLine("Got client request: " & RequestCode.ToString())
-
-                    switch (requestCode)
+                    active = tcpSocket;
+                    if (!Persistent)
                     {
-                        case IMDPROXY_REQ.IMDPROXY_REQ_INFO:
-                            SendInfo(tcpStream);
-                            break;
-
-                        case IMDPROXY_REQ.IMDPROXY_REQ_READ:
-                            ReadData(tcpStream, outBuffer, ref managedBuffer);
-                            break;
-
-                        case IMDPROXY_REQ.IMDPROXY_REQ_WRITE:
-                            WriteData(tcpStream, ref managedBuffer);
-                            break;
-
-                        case IMDPROXY_REQ.IMDPROXY_REQ_CLOSE:
-                            Trace.WriteLine("Closing connection.");
-                            closing = true;
-                            break;
-
-                        default:
-                            Trace.WriteLine($"Unsupported request code: {requestCode}");
-                            return;
+                        accepting = null;
                     }
                 }
 
-                OnClientDisconnected(EventArgs.Empty);
+                if (!Persistent)
+                {
+                    listener.Stop();
+                }
+
+                // Stop either precedes publication or drains this callback pair with the worker.
+                lock (socketGate)
+                {
+                    if (stopping)
+                    {
+                        return;
+                    }
+                }
+
+                try
+                {
+                    OnClientConnected(EventArgs.Empty);
+
+                    for (bool closing = false; !closing; )
+                    {
+                        IMDPROXY_REQ requestCode;
+
+                        try
+                        {
+                            requestCode = tcpStream.Read<IMDPROXY_REQ>();
+                        }
+                        catch (SocketException ex)
+                        when (ex.ErrorCode is NativeConstants.WSAECONNRESET or NativeConstants.ECONNRESET)
+                        {
+                            Trace.WriteLine("Connection reset by client.");
+                            break;
+                        }
+                        catch (EndOfStreamException)
+                        {
+                            Trace.WriteLine("Connection closed.");
+                            break;
+                        }
+
+                        // Trace.WriteLine("Got client request: " & RequestCode.ToString())
+
+                        switch (requestCode)
+                        {
+                            case IMDPROXY_REQ.IMDPROXY_REQ_INFO:
+                                SendInfo(tcpStream);
+                                break;
+
+                            case IMDPROXY_REQ.IMDPROXY_REQ_READ:
+                                ReadData(tcpStream, outBuffer, ref managedBuffer);
+                                break;
+
+                            case IMDPROXY_REQ.IMDPROXY_REQ_WRITE:
+                                WriteData(tcpStream, ref managedBuffer);
+                                break;
+
+                            case IMDPROXY_REQ.IMDPROXY_REQ_CLOSE:
+                                Trace.WriteLine("Closing connection.");
+                                closing = true;
+                                break;
+
+                            default:
+                                Trace.WriteLine($"Unsupported request code: {requestCode}");
+                                return;
+                        }
+                    }
+                }
+                finally
+                {
+                    lock (socketGate)
+                    {
+                        if (ReferenceEquals(active, tcpSocket))
+                        {
+                            active = null;
+                        }
+                    }
+
+                    OnClientDisconnected(EventArgs.Empty);
+                }
             }
-            while (Persistent && listener?.Server?.LocalEndPoint is not null);
+            while (Persistent && !stopping);
+        }
+        catch (Exception ex) when (stopping && ex is SocketException or ObjectDisposedException or IOException or InvalidOperationException)
+        {
+            Trace.WriteLine("TCP service stopped.");
         }
         catch (Exception ex)
         {
             Trace.WriteLine($"Unhandled exception in service thread: {ex}");
-            OnServiceUnhandledException(new ThreadExceptionEventArgs(ex));
+            try
+            {
+                OnServiceUnhandledException(new ThreadExceptionEventArgs(ex));
+            }
+            catch (Exception notificationError)
+            {
+                Trace.WriteLine(notificationError);
+            }
         }
         finally
         {
@@ -223,10 +316,20 @@ public class DevioTcpService : DevioServiceBase
                 ArrayPool<byte>.Shared.Return(managedBuffer);
             }
 
-            listener?.Stop();
+            if (listener is not null)
+            {
+                EmergencyStopServiceThread();
+            }
 
             Trace.WriteLine("Client disconnected.");
-            OnServiceShutdown(EventArgs.Empty);
+            try
+            {
+                OnServiceShutdown(EventArgs.Empty);
+            }
+            catch (Exception notificationError)
+            {
+                Trace.WriteLine(notificationError);
+            }
         }
     }
 
@@ -350,5 +453,122 @@ public class DevioTcpService : DevioServiceBase
 
     public override DeviceFlags ProxyModeFlags => DeviceFlags.TypeProxy | DeviceFlags.ProxyTypeTCP;
 
-    protected override void EmergencyStopServiceThread() => internalShutdownRequestAction?.Invoke();
+    protected override void OnStopServiceThread(EventArgs e)
+    {
+        EmergencyStopServiceThread();
+        base.OnStopServiceThread(e);
+    }
+
+    private Task? DirectWorker()
+    {
+        lock (socketGate)
+        {
+            return ServiceThread is null && worker != Thread.CurrentThread ? completion?.Task : null;
+        }
+    }
+
+    public override bool WaitForExit(TimeSpan timeout)
+        => DirectWorker()?.Wait(timeout) ?? base.WaitForExit(timeout);
+
+    public override async ValueTask<bool> WaitForExitAsync(TimeSpan timeout)
+    {
+        if (DirectWorker() is not { } running)
+        {
+            return await base.WaitForExitAsync(timeout).ConfigureAwait(false);
+        }
+
+        if (timeout == Timeout.InfiniteTimeSpan)
+        {
+            await running.ConfigureAwait(false);
+            return true;
+        }
+
+        return await Task.WhenAny(running, Task.Delay(timeout)).ConfigureAwait(false) == running;
+    }
+
+    private bool DeferWorkerDisposal()
+    {
+        lock (socketGate)
+        {
+            if (worker != Thread.CurrentThread)
+            {
+                return false;
+            }
+
+            if (disposalQueued)
+            {
+                return true;
+            }
+
+            disposalQueued = true;
+        }
+
+        EmergencyStopServiceThread();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await base.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine(ex);
+            }
+        });
+        return true;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (!disposing || !DeferWorkerDisposal())
+        {
+            base.Dispose(disposing);
+        }
+    }
+
+    public override ValueTask DisposeAsync()
+        => DeferWorkerDisposal() ? default : base.DisposeAsync();
+
+    internal override ValueTask DrainAsync()
+    {
+        EmergencyStopServiceThread();
+        lock (socketGate)
+        {
+            return completion is null ? default : new ValueTask(completion.Task);
+        }
+    }
+
+    /// <summary>Stops accepting and serving TCP requests without joining the worker.</summary>
+    /// <remarks>
+    /// Safe to call from a dispatcher synchronously invoked by a service callback.
+    /// Return from that callback before waiting for exit or disposing the service.
+    /// The owner remains responsible for dismount and disposal. A stop before
+    /// startup prevents subsequent starts.
+    /// </remarks>
+    public void RequestStop() => StopTransport();
+
+    protected override void EmergencyStopServiceThread() => StopTransport();
+
+    private void StopTransport()
+    {
+        Socket? client;
+        TcpListener? listener;
+        lock (socketGate)
+        {
+            stopping = true;
+            listener = accepting;
+            accepting = null;
+            client = active;
+            active = null;
+        }
+
+        try
+        {
+            listener?.Stop();
+        }
+        finally
+        {
+            client?.Dispose();
+        }
+    }
 }

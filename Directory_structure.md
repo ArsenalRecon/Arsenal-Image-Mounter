@@ -17,9 +17,18 @@ https://arsenalrecon.com/weapons/image-mounter/
 One-piece (with the exception of some third-party libraries for supporting
 forensics image file formats) powerful tool for mounting disk image files as
 virtual drives. Supports raw disk images and various virtual machine image
-formats through integrated DiscUtils library. Also supports certain forensics
-image formats if libewf.dll, libaff4.dll and libqcow.dll are also installed.
+formats through integrated DiscUtils library. Other image formats require
+provider-specific libraries such as libewf.dll and libqcow.dll.
 Automatically installs necessary driver components if not already installed.
+
+The managed AFF4 disk image provider opens `.aff4` files read-only.
+It requires both `libaff4_devio.dll` and `libaff4.dll` for the process
+architecture. The [native package](Managed%20Source/Arsenal.ImageMounter.Native/runtimes)
+includes both libraries for Windows x86, x64, ARM and ARM64. It does
+not include an AFF4 provider runtime for Linux or FreeBSD.
+[DevioServiceFactory](Managed%20Source/Arsenal.ImageMounter/Devio/Server/Interaction/DevioServiceFactory.cs)
+opens the first image by default. Use `GetProviderLibAFF4(containerfile, index)`
+to select a different image by its zero-based index.
 
 ArsenalImageMounter.exe requires .NET 9.0, which can be installed on Windows 8
 and later.

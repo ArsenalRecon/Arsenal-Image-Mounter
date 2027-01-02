@@ -39,19 +39,24 @@ public partial class DevioProviderLibEwf : DevioProviderUnmanagedBase
 {
     public event EventHandler? Finishing;
 
-    public static readonly byte AccessFlagsRead = libewf_get_access_flags_read();
-    public static readonly byte AccessFlagsReadWrite = libewf_get_access_flags_read_write();
-    public static readonly byte AccessFlagsWrite = libewf_get_access_flags_write();
-    public static readonly byte AccessFlagsWriteResume = libewf_get_access_flags_write_resume();
+    public static readonly int AccessFlagsRead = libewf_get_access_flags_read();
+    public static readonly int AccessFlagsReadWrite = libewf_get_access_flags_read_write();
+    public static readonly int AccessFlagsWrite = libewf_get_access_flags_write();
+    public static readonly int AccessFlagsWriteResume = libewf_get_access_flags_write_resume();
 
     #region SafeHandles
     public sealed class SafeLibEwfFileHandle : SafeHandleZeroOrMinusOneIsInvalid
     {
 
+        // An existing native file is already open. The marshaller uses the
+        // parameterless constructor for a newly initialized allocation.
+        internal bool Opened { get; set; }
+
         public SafeLibEwfFileHandle(nint handle, bool ownsHandle)
             : base(ownsHandle)
         {
             SetHandle(handle);
+            Opened = true;
         }
 
         public SafeLibEwfFileHandle()
@@ -59,7 +64,19 @@ public partial class DevioProviderLibEwf : DevioProviderUnmanagedBase
         {
         }
 
-        protected override bool ReleaseHandle() => libewf_handle_close(handle, out _) >= 0;
+        private volatile Exception? releaseError;
+
+        protected override bool ReleaseHandle()
+        {
+            releaseError = LibYalCleanup.Release(handle, Opened ? libewf_handle_close : null, libewf_handle_free, CreateError);
+            return releaseError is null;
+        }
+
+        internal void DisposeAndCheck(Exception? primary = null)
+        {
+            Dispose();
+            LibYalCleanup.CheckRelease(releaseError, primary);
+        }
 
         public override string ToString()
         {
@@ -87,7 +104,7 @@ public partial class DevioProviderLibEwf : DevioProviderUnmanagedBase
         {
         }
 
-        protected override bool ReleaseHandle() => libewf_error_free(ref handle) >= 0;
+        protected override bool ReleaseHandle() => LibYalCleanup.ReleaseError(ref handle, libewf_error_free);
 
         public override string ToString()
         {
@@ -100,9 +117,9 @@ public partial class DevioProviderLibEwf : DevioProviderUnmanagedBase
 
             try
             {
-                var numChars = libewf_error_backtrace_sprint(this, out errmsg[0], errmsg.Length);
+                var numChars = libewf_error_backtrace_sprint(this, out errmsg[0], (nuint)errmsg.Length);
 
-                if (numChars > 0)
+                if (numChars > 0 && numChars <= errmsg.Length)
                 {
                     var endpos = errmsg.AsSpan(0, numChars).IndexOfTerminator();
 
@@ -128,26 +145,26 @@ public partial class DevioProviderLibEwf : DevioProviderUnmanagedBase
     }
     #endregion
 
-    public byte Flags { get; }
+    public int Flags { get; }
 
     public SafeLibEwfFileHandle SafeHandle { get; }
 
 #if NET7_0_OR_GREATER
     [LibraryImport("libewf")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
-    private static partial byte libewf_get_access_flags_read();
+    private static partial int libewf_get_access_flags_read();
 
     [LibraryImport("libewf")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
-    private static partial byte libewf_get_access_flags_read_write();
+    private static partial int libewf_get_access_flags_read_write();
 
     [LibraryImport("libewf")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
-    private static partial byte libewf_get_access_flags_write();
+    private static partial int libewf_get_access_flags_write();
 
     [LibraryImport("libewf")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
-    private static partial byte libewf_get_access_flags_write_resume();
+    private static partial int libewf_get_access_flags_write_resume();
 
     [LibraryImport("libewf", StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(AnsiStringMarshaller))]
     [UnmanagedCallConv(CallConvs = new Type[] { typeof(CallConvCdecl) })]
@@ -237,6 +254,10 @@ public partial class DevioProviderLibEwf : DevioProviderUnmanagedBase
     private static partial int libewf_handle_close(nint handle, out nint errobj);
 
     [LibraryImport("libewf")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial int libewf_handle_free(ref nint handle, out nint errobj);
+
+    [LibraryImport("libewf")]
     [UnmanagedCallConv(CallConvs = new Type[] { typeof(CallConvCdecl) })]
     private static partial int libewf_notify_stream_close(out nint errobj);
 
@@ -311,15 +332,15 @@ public partial class DevioProviderLibEwf : DevioProviderUnmanagedBase
 
     [LibraryImport("libewf")]
     [UnmanagedCallConv(CallConvs = new Type[] { typeof(CallConvCdecl) })]
-    private static partial int libewf_error_free(ref nint errobj);
+    private static partial void libewf_error_free(ref nint errobj);
 
     [LibraryImport("libewf")]
     [UnmanagedCallConv(CallConvs = new Type[] { typeof(CallConvCdecl) })]
-    private static partial int libewf_error_sprint(SafeLibEwfErrorObjectHandle errobj, out byte buffer, int length);
+    private static partial int libewf_error_sprint(SafeLibEwfErrorObjectHandle errobj, out byte buffer, nuint length);
 
     [LibraryImport("libewf")]
     [UnmanagedCallConv(CallConvs = new Type[] { typeof(CallConvCdecl) })]
-    private static partial int libewf_error_backtrace_sprint(SafeLibEwfErrorObjectHandle errobj, out byte buffer, int length);
+    private static partial int libewf_error_backtrace_sprint(SafeLibEwfErrorObjectHandle errobj, out byte buffer, nuint length);
 
     [LibraryImport("libewf")]
     [UnmanagedCallConv(CallConvs = new Type[] { typeof(CallConvCdecl) })]
@@ -351,16 +372,16 @@ public partial class DevioProviderLibEwf : DevioProviderUnmanagedBase
 #else
 
     [DllImport("libewf", CallingConvention = CallingConvention.Cdecl, ThrowOnUnmappableChar = true)]
-    private static extern byte libewf_get_access_flags_read();
+    private static extern int libewf_get_access_flags_read();
 
     [DllImport("libewf", CallingConvention = CallingConvention.Cdecl, ThrowOnUnmappableChar = true)]
-    private static extern byte libewf_get_access_flags_read_write();
+    private static extern int libewf_get_access_flags_read_write();
 
     [DllImport("libewf", CallingConvention = CallingConvention.Cdecl, ThrowOnUnmappableChar = true)]
-    private static extern byte libewf_get_access_flags_write();
+    private static extern int libewf_get_access_flags_write();
 
     [DllImport("libewf", CallingConvention = CallingConvention.Cdecl, ThrowOnUnmappableChar = true)]
-    private static extern byte libewf_get_access_flags_write_resume();
+    private static extern int libewf_get_access_flags_write_resume();
 
     [DllImport("libewf", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi, ThrowOnUnmappableChar = true)]
     [SuppressMessage("Globalization", "CA2101:Specify marshaling for P/Invoke string arguments", Justification = "Most probably an analyzer bug")]
@@ -426,6 +447,9 @@ public partial class DevioProviderLibEwf : DevioProviderUnmanagedBase
     [DllImport("libewf", CallingConvention = CallingConvention.Cdecl, ThrowOnUnmappableChar = true)]
     private static extern int libewf_handle_close(nint handle, out nint errobj);
 
+    [DllImport("libewf", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int libewf_handle_free(ref nint handle, out nint errobj);
+
     [DllImport("libewf", CallingConvention = CallingConvention.Cdecl, ThrowOnUnmappableChar = true)]
     private static extern int libewf_notify_stream_close(out nint errobj);
 
@@ -482,13 +506,13 @@ public partial class DevioProviderLibEwf : DevioProviderUnmanagedBase
     private static extern int libewf_error_fprint(SafeLibEwfErrorObjectHandle errobj, nint clibfile);
 
     [DllImport("libewf", CallingConvention = CallingConvention.Cdecl, ThrowOnUnmappableChar = true)]
-    private static extern int libewf_error_free(ref nint errobj);
+    private static extern void libewf_error_free(ref nint errobj);
 
     [DllImport("libewf", CallingConvention = CallingConvention.Cdecl)]
-    private static extern int libewf_error_sprint(SafeLibEwfErrorObjectHandle errobj, out byte buffer, int length);
+    private static extern int libewf_error_sprint(SafeLibEwfErrorObjectHandle errobj, out byte buffer, nuint length);
 
     [DllImport("libewf", CallingConvention = CallingConvention.Cdecl)]
-    private static extern int libewf_error_backtrace_sprint(SafeLibEwfErrorObjectHandle errobj, out byte buffer, int length);
+    private static extern int libewf_error_backtrace_sprint(SafeLibEwfErrorObjectHandle errobj, out byte buffer, nuint length);
 
     [DllImport("libewf", CallingConvention = CallingConvention.Cdecl, ThrowOnUnmappableChar = true)]
     [SuppressMessage("Globalization", "CA2101:Specify marshaling for P/Invoke string arguments", Justification = "Most probably an analyzer bug")]
@@ -542,14 +566,14 @@ public partial class DevioProviderLibEwf : DevioProviderUnmanagedBase
     {
         if (path is null || string.IsNullOrWhiteSpace(path))
         {
-            if (libewf_notify_stream_close(out var errobj) < 0)
+            if (libewf_notify_stream_close(out var errobj) < 0 || errobj != 0)
             {
                 ThrowError(errobj, "Error closing notification stream.");
             }
         }
         else
         {
-            if (libewf_notify_stream_open(path, out var errobj) < 0)
+            if (libewf_notify_stream_open(path, out var errobj) < 0 || errobj != 0)
             {
                 ThrowError(errobj, $"Error opening {path}.");
             }
@@ -560,10 +584,10 @@ public partial class DevioProviderLibEwf : DevioProviderUnmanagedBase
     {
         var pipename = $"DevioProviderLibEwf-{Guid.NewGuid()}";
         var pipe = new NamedPipeServerStream(pipename, PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.None);
-        if (libewf_notify_stream_open($@"\\?\PIPE\{pipename}", out var errobj) < 0)
+        if (libewf_notify_stream_open($@"\\?\PIPE\{pipename}", out var errobj) < 0 || errobj != 0)
         {
-            pipe.Dispose();
-            ThrowError(errobj, $"Error opening named pipe {pipename}.");
+            var failure = CreateError(errobj, $"Error opening named pipe {pipename}.");
+            ProviderCleanup.Run(() => throw failure, pipe.Dispose);
         }
 
         pipe.WaitForConnection();
@@ -575,7 +599,12 @@ public partial class DevioProviderLibEwf : DevioProviderUnmanagedBase
         set => libewf_notify_set_verbose(value ? 1 : 0);
     }
 
-    public DevioProviderLibEwf(string[] filenames, byte Flags)
+    public DevioProviderLibEwf(string[] filenames, int Flags)
+        : this(filenames, Flags, null)
+    {
+    }
+
+    private DevioProviderLibEwf(string[] filenames, int Flags, uint? sectorSizeOverride)
     {
         if (File.Exists(filenames[0]))
         {
@@ -591,71 +620,65 @@ public partial class DevioProviderLibEwf : DevioProviderUnmanagedBase
 
         this.Flags = Flags;
 
-        if (libewf_handle_initialize(out var safeHandle, out var errobj) != 1
-            || safeHandle.IsInvalid 
-            || errobj != 0)
-        {
-            ThrowError(errobj, "Error initializing libewf handle.");
-        }
-
+        var result = libewf_handle_initialize(out var safeHandle, out var errobj);
         SafeHandle = safeHandle;
-
-        f_libewf_handle_open func;
-
-        if (IOExtensions.IsWindows)
+        try
         {
-            func = libewf_handle_open_wide;
+            if (result != 1 || SafeHandle.IsInvalid || errobj != 0)
+            {
+                ThrowError(errobj, "Error initializing libewf handle.");
+            }
+
+            f_libewf_handle_open open = IOExtensions.IsWindows ? libewf_handle_open_wide : libewf_handle_open;
+            SafeHandle.Opened = open(SafeHandle, filenames, filenames.Length, Flags, out errobj) == 1;
+            if (!SafeHandle.Opened || errobj != 0)
+            {
+                ThrowError(errobj, "Error opening image file(s)");
+            }
+
+            // Only change the logical disk presented to AIM. libewf still uses its own chunk layout.
+            var sectorSize = sectorSizeOverride.GetValueOrDefault();
+            if (!sectorSizeOverride.HasValue &&
+                (libewf_handle_get_bytes_per_sector(SafeHandle, out sectorSize, out errobj) < 0 || errobj != 0))
+            {
+                ThrowError(errobj, "Unable to get number of bytes per sector");
+            }
+
+            SectorSize = sectorSize;
+
+            if (libewf_handle_get_chunk_size(SafeHandle, out var chunkSize, out errobj) < 0 || errobj != 0)
+            {
+                ThrowError(errobj, "Unable to get chunk size");
+            }
+
+            ChunkSize = chunkSize;
+
+            if (libewf_handle_get_sectors_per_chunk(SafeHandle, out var sectorsPerChunk, out errobj) < 0 || errobj != 0)
+            {
+                ThrowError(errobj, "Unable to get number of sectors per chunk");
+            }
+
+            SectorsPerChunk = sectorsPerChunk;
         }
-        else
+        catch (Exception ex)
         {
-            func = libewf_handle_open;
+            SafeHandle?.DisposeAndCheck(ex);
+            throw;
         }
-
-        if (func(SafeHandle, filenames, filenames.Length, Flags, out errobj) != 1 || errobj != 0)
-        {
-            ThrowError(errobj, "Error opening image file(s)");
-        }
-
-        if (libewf_handle_get_bytes_per_sector(SafeHandle, out var sectorSize, out errobj) < 0 || errobj != 0)
-        {
-            ThrowError(errobj, "Unable to get number of bytes per sector");
-        }
-
-        SectorSize = sectorSize;
-
-        if (libewf_handle_get_chunk_size(SafeHandle, out var chunkSize, out errobj) < 0 || errobj != 0)
-        {
-            ThrowError(errobj, "Unable to get chunk size");
-        }
-
-        ChunkSize = chunkSize;
-
-        if (libewf_handle_get_sectors_per_chunk(SafeHandle, out var sectorsPerChunk, out errobj) < 0 || errobj != 0)
-        {
-            ThrowError(errobj, "Unable to get number of sectors per chunk");
-        }
-
-        SectorsPerChunk = sectorsPerChunk;
     }
 
-    protected static void ThrowError(nint errobj, string message)
+    private static IOException CreateError(nint errobj, string message)
+        => LibYalCleanup.CreateError(new SafeLibEwfErrorObjectHandle(errobj, ownsHandle: true), message);
+
+    protected static void ThrowError(nint errobj, string message) => throw CreateError(errobj, message);
+
+    public DevioProviderLibEwf(string firstfilename, int Flags)
+        : this(firstfilename, Flags, null)
     {
-        if (errobj != 0)
-        {
-            using var err = new SafeLibEwfErrorObjectHandle(errobj, ownsHandle: true);
-
-            var errmsg = err.ToString();
-
-            throw new IOException($"{message}: {errmsg}");
-        }
-        else
-        {
-            throw new IOException(message);
-        }
     }
 
-    public DevioProviderLibEwf(string firstfilename, byte Flags)
-        : this([.. ProviderSupport.EnumerateMultiSegmentFiles(firstfilename)], Flags)
+    internal DevioProviderLibEwf(string firstfilename, int Flags, uint? sectorSize)
+        : this([.. ProviderSupport.EnumerateMultiSegmentFiles(firstfilename)], Flags, sectorSize)
     {
     }
 
@@ -799,14 +822,16 @@ public partial class DevioProviderLibEwf : DevioProviderUnmanagedBase
 
     protected override void Dispose(bool disposing)
     {
-        Finishing?.Invoke(this, EventArgs.Empty);
-
-        if (disposing && SafeHandle is not null)
+        if (!disposing)
         {
-            SafeHandle.Dispose();
+            // The safe handle has its own finalizer. Never run user callbacks there.
+            return;
         }
 
-        base.Dispose(disposing);
+        ProviderCleanup.Run(
+            () => Finishing?.Invoke(this, EventArgs.Empty),
+            () => SafeHandle?.DisposeAndCheck(),
+            () => base.Dispose(true));
     }
 
     public override uint SectorSize { get; }

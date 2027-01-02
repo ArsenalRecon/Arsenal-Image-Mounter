@@ -24,14 +24,7 @@ AIMWrFltrDeviceWorkerThread(PVOID Context)
         KeGetCurrentThread(),
         device_extension->DeviceObject));
 
-    PUCHAR block_buffer = new UCHAR[DIFF_BLOCK_SIZE];
-
-    if (block_buffer == NULL)
-    {
-        PsTerminateSystemThread(STATUS_INSUFFICIENT_RESOURCES);
-        return;
-    }
-
+    PUCHAR block_buffer = device_extension->WorkerBuffer;
     PLIST_ENTRY request = &device_extension->ListHead;
 
     KLOCK_QUEUE_HANDLE lock_handle = { 0 };
@@ -53,11 +46,15 @@ AIMWrFltrDeviceWorkerThread(PVOID Context)
 
         // Pick next request in queue
         request = device_extension->ListHead.Flink;
+        bool preparing = AIMWrFltrClaimPreparationLocked(device_extension, request);
 
         AIMWrFltrReleaseLock(&lock_handle, &lowest_assumed_irql);
 
+        // ShutdownThread stops admission. A producer may still hold a
+        // remove lock and be about to enqueue its request. Only cleanup
+        // signals StopWorker after the last such lock has drained.
         if (request == &device_extension->ListHead &&
-            device_extension->ShutdownThread)
+            device_extension->StopWorker)
         {
             KdPrint((__FUNCTION__ ": Device %p queue empty, worker thread shutting down\n",
                 device_extension->DeviceObject));
@@ -99,7 +96,13 @@ AIMWrFltrDeviceWorkerThread(PVOID Context)
 
         PCACHED_IRP cached_irp = CONTAINING_RECORD(request, CACHED_IRP, ListEntry);
 
-        if (device_extension->ShutdownThread &&
+        if (preparing)
+        {
+            NTSTATUS status = AIMWrFltrRunPreparation(device_extension, cached_irp);
+            cached_irp->Irp->IoStatus.Status = status;
+            IoCompleteRequest(cached_irp->Irp, IO_NO_INCREMENT);
+        }
+        else if (device_extension->ShutdownThread &&
             (device_extension->DiffFileObject->Flags & FO_DELETE_ON_CLOSE) != 0)
         {
             if (cached_irp->Irp != NULL)
@@ -133,7 +136,7 @@ AIMWrFltrDeviceWorkerThread(PVOID Context)
                         DbgBreakPoint();
 #endif
 
-                    device_extension->Statistics.DelayWriteFailed = TRUE;
+                    AIMWrFltrRecordDelayedWriteFailure(device_extension, status);
 
                     DbgPrint(__FUNCTION__ ": Delayed write failed: 0x%X\n",
                         status);
@@ -150,6 +153,7 @@ AIMWrFltrDeviceWorkerThread(PVOID Context)
                 status = AIMWrFltrDeferredFlushBuffers(device_extension, cached_irp);
                 break;
 
+            case IRP_MJ_INTERNAL_DEVICE_CONTROL:
             case IRP_MJ_DEVICE_CONTROL:
                 switch (io_stack->Parameters.DeviceIoControl.IoControlCode)
                 {
@@ -201,7 +205,10 @@ AIMWrFltrDeviceWorkerThread(PVOID Context)
                     (int)io_stack->MajorFunction,
                     status);
 
-                device_extension->Statistics.LastErrorCode = status;
+                if (!device_extension->Statistics.DelayWriteFailed)
+                {
+                    device_extension->Statistics.LastErrorCode = status;
+                }
             }
         }
 
@@ -210,8 +217,6 @@ AIMWrFltrDeviceWorkerThread(PVOID Context)
 
     KdPrint((__FUNCTION__ ": Terminating worker thread for device %p\n",
         device_extension->DeviceObject));
-
-    delete[] block_buffer;
 
     PsTerminateSystemThread(STATUS_SUCCESS);
 }

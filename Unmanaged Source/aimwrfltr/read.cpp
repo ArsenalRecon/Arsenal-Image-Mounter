@@ -26,19 +26,31 @@ AIMWrFltrRead(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
         return AIMWrFltrHandleRemovedDevice(Irp);
     }
 
-    if ((!device_extension->Statistics.IsProtected) ||
-        (!device_extension->Statistics.Initialized &&
-            !NT_SUCCESS(AIMWrFltrInitializeDiffDevice(device_extension))))
+    if (!device_extension->Statistics.IsProtected)
     {
         return AIMWrFltrSendToNextDriver(DeviceObject, Irp);
     }
 
     Irp->IoStatus.Information = 0;
+    NTSTATUS status;
+    if (!device_extension->Statistics.Initialized)
+    {
+        status = AIMWrFltrInitializeDiffDevice(device_extension);
+        if (!NT_SUCCESS(status))
+        {
+            if (NT_SUCCESS(device_extension->DiffInitializationError))
+            {
+                // Preserve startup reads while the target length is unavailable.
+                return AIMWrFltrSendToNextDriver(DeviceObject, Irp);
+            }
+
+            Irp->IoStatus.Status = status;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return status;
+        }
+    }
 
     PIO_STACK_LOCATION io_stack = IoGetCurrentIrpStackLocation(Irp);
-
-    NTSTATUS status;
-
     InterlockedIncrement64(&device_extension->Statistics.ReadRequests);
 
     InterlockedExchangeAdd64(&device_extension->Statistics.ReadBytes,

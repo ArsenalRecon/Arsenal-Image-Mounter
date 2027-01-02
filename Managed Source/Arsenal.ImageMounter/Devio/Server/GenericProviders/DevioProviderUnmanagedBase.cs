@@ -176,65 +176,79 @@ public abstract class DevioProviderUnmanagedBase : IDevioProvider
     public virtual void SharedKeys(IMDPROXY_SHARED_REQ Request, out IMDPROXY_SHARED_RESP Response, out ulong[] Keys)
         => throw new NotImplementedException();
 
-    public bool IsDisposed { get; private set; } // To detect redundant calls
+    private readonly TaskCompletionSource<bool> disposal = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly AsyncLocal<bool?> inDisposal = new();
+    private int disposalStarted;
 
-    // IDisposable
+    /// <summary>
+    /// Gets whether the provider has reached the end of its disposal path.
+    /// </summary>
+    public bool IsDisposed { get; private set; }
+
+    /// <summary>
+    /// Releases provider resources and raises the disposal notifications.
+    /// </summary>
+    /// <param name="disposing">True for explicit disposal, false for finalization.</param>
     protected virtual void Dispose(bool disposing)
     {
-        OnDisposing(EventArgs.Empty);
-
-        if (!IsDisposed)
+        try
         {
-            if (disposing)
-            {
-                // TODO: dispose managed state (managed objects).
-            }
-
-            // TODO: free unmanaged resources (unmanaged objects) and override Finalize() below.
-            // TODO: set large fields to null.
+            OnDisposing(EventArgs.Empty);
         }
-
-        IsDisposed = true;
-
-        OnDisposed(EventArgs.Empty);
+        finally
+        {
+            IsDisposed = true;
+            OnDisposed(EventArgs.Empty);
+        }
     }
 
-    // IAsyncDisposable
-    public virtual async ValueTask DisposeAsync()
+    private Task DisposeOnce()
     {
-        OnDisposing(EventArgs.Empty);
-
-        if (!IsDisposed)
+        // Claim cleanup before entering derived code. A notification can reenter
+        // either entry point and must not wait for its own callback to return.
+        if (Interlocked.Exchange(ref disposalStarted, 1) != 0)
         {
-            // TODO: dispose managed state (managed objects).
-
-            // TODO: free unmanaged resources (unmanaged objects) and override Finalize() below.
-            // TODO: set large fields to null.
+            return inDisposal.Value == true && !disposal.Task.IsCompleted ? Task.CompletedTask : disposal.Task;
         }
 
-        IsDisposed = true;
+        inDisposal.Value = true;
+        try
+        {
+            Dispose(true);
+            GC.SuppressFinalize(this);
+            disposal.SetResult(true);
+        }
+        catch (Exception ex)
+        {
+            disposal.SetException(ex);
+        }
+        finally
+        {
+            // A non-null value, even false, keeps this provider's key in the caller's execution context.
+            inDisposal.Value = null;
+        }
 
-        OnDisposed(EventArgs.Empty);
-
-        GC.SuppressFinalize(this);
+        return disposal.Task;
     }
 
-    // TODO: override Finalize() only if Dispose(ByVal disposing As Boolean) above has code to free unmanaged resources.
+    /// <summary>
+    /// Releases resources through the same virtual cleanup hook as <see cref="Dispose()"/>.
+    /// Providers with asynchronous cleanup can override this method.
+    /// </summary>
+    public virtual ValueTask DisposeAsync() => new(DisposeOnce());
+
     ~DevioProviderUnmanagedBase()
     {
-        // Do not change this code.  Put cleanup code in Dispose(ByVal disposing As Boolean) above.
-        Dispose(false);
+        if (!IsDisposed)
+        {
+            Dispose(false);
+        }
     }
 
     /// <summary>
     /// Releases all resources used by this instance.
     /// </summary>
-    public void Dispose()
-    {
-        // Do not change this code.  Put cleanup code in Dispose(ByVal disposing As Boolean) above.
-        Dispose(true);
-        GC.SuppressFinalize(this);
-    }
+    public void Dispose() => DisposeOnce().GetAwaiter().GetResult();
 
     /// <summary>
     /// Raises Disposing event.

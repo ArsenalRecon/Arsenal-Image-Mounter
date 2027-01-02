@@ -35,7 +35,18 @@ public class CombinedSeekStream : CompatibilityStream
 
     public event EventHandler? Disposed;
 
-    public IReadOnlyCollection<KeyValuePair<long, Stream>> BaseStreams => streams;
+    public IReadOnlyCollection<KeyValuePair<long, Stream>> BaseStreams => streams.AsReadOnly();
+
+    internal bool MembersSealed { get; private set; }
+
+    /// <summary>Freeze membership before advertising a fixed set of backing streams.</summary>
+    public void SealMembers()
+    {
+        lock (streams)
+        {
+            MembersSealed = true;
+        }
+    }
 
     public Stream CurrentBaseStream => current.Value;
 
@@ -107,12 +118,16 @@ public class CombinedSeekStream : CompatibilityStream
             return;
         }
 
-        checked
+        lock (streams)
         {
-            _length += stream.Length;
-        }
+            if (MembersSealed)
+            {
+                throw new InvalidOperationException("The stream collection is sealed.");
+            }
 
-        streams.Add(new(_length, stream));
+            _length = checked(_length + stream.Length);
+            streams.Add(new(_length, stream));
+        }
     }
 
     public override int Read(byte[] buffer, int index, int count)

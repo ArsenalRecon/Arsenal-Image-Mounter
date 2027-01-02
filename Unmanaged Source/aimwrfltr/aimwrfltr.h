@@ -316,9 +316,76 @@ public:
     }
 };
 
+C_ASSERT(sizeof(AIMWRFLTR_PREPARATION) == 40);
+C_ASSERT(FIELD_OFFSET(AIMWRFLTR_PREPARATION, AttachmentId) == 16);
+C_ASSERT(FIELD_OFFSET(AIMWRFLTR_PREPARATION, PreparationId) == 24);
+C_ASSERT(FIELD_OFFSET(AIMWRFLTR_PREPARATION, Status) == 36);
+
+C_ASSERT(sizeof(AIMWRFLTR_CONFIRMED_REMOVE) == 48);
+C_ASSERT(FIELD_OFFSET(AIMWRFLTR_CONFIRMED_REMOVE, DeviceNumber) == 12);
+C_ASSERT(FIELD_OFFSET(AIMWRFLTR_CONFIRMED_REMOVE, AttachmentId) == 16);
+C_ASSERT(FIELD_OFFSET(AIMWRFLTR_CONFIRMED_REMOVE, PreparationId) == 24);
+C_ASSERT(FIELD_OFFSET(AIMWRFLTR_CONFIRMED_REMOVE, AdapterHandle) == 32);
+C_ASSERT(FIELD_OFFSET(AIMWRFLTR_CONFIRMED_REMOVE, Result) == 40);
+C_ASSERT(FIELD_OFFSET(AIMWRFLTR_CONFIRMED_REMOVE, Status) == 44);
+
+typedef struct _AIMWRFLTR_PREPARATION_STATE
+{
+    ULONGLONG AttachmentId;
+    ULONGLONG PreparationId;
+    PFILE_OBJECT Owner;
+
+    // ListLock protects both the reservation and its position relative
+    // to cached writes. A nonzero PreparationId denotes a completed save.
+    ULONGLONG NextId;
+    ULONG DirectMutations;
+    struct _CACHED_IRP* Queued;
+    bool OwnerCleanup;
+
+    // Owner without an ID is a pending save. Both denote an abortable
+    // save. An ID without an owner is irrevocable until terminal cleanup.
+    bool Reserved() const
+    {
+        return Owner != NULL || PreparationId != 0;
+    }
+} AIMWRFLTR_PREPARATION_STATE;
+
 //
 // Device Extension
 //
+
+#if defined(AIM_TEST_OVERLAY_BINDING) && (NTDDI_VERSION >= NTDDI_WIN8)
+#define AIMWRFLTR_OVERLAY_REGISTRATION
+#include <overlaybinding.h>
+
+// A control open pins only its own device object. The gate protects
+// lookup and revocation. A disk remove lock protects each active call.
+struct AIMWRFLTR_OWNER_DEVICE
+{
+    KSPIN_LOCK Gate;
+    struct _DEVICE_EXTENSION* Disk;
+    bool Revoked;
+};
+
+struct AIMWRFLTR_BINDING
+{
+    ULONGLONG LunId;
+    ULONGLONG AttachmentId;
+    ULONG Port;
+    ULONG Number;
+    PKEVENT Revoked;
+    PVOID ControllerIdentity;
+
+    // ListLock protects publication and withdrawal. Only the synchronous
+    // submitter frees the packet, after child and cancel routine rundown.
+    IMSCSI_STOP_DECISION* Pending;
+    bool Submitted;
+
+    bool Live(ULONGLONG Id) const;
+    void Withdraw();
+    void Release();
+};
+#endif
 
 typedef struct _DEVICE_EXTENSION
 {
@@ -373,6 +440,17 @@ typedef struct _DEVICE_EXTENSION
     // Sector size of diff device
     //
     ULONG DiffDeviceSectorSize;
+    PUCHAR DiffHeaderBuffer;
+    NTSTATUS DiffInitializationError;
+
+    // Written by the worker, cleared only after a confirmed backing flush.
+    bool DiffMetadataDirty;
+
+    AIMWRFLTR_PREPARATION_STATE Preparation;
+#ifdef AIMWRFLTR_OVERLAY_REGISTRATION
+    AIMWRFLTR_BINDING Binding;
+    PDEVICE_OBJECT OwnerControl;
+#endif
 
     //
     // RemoveLock prevents removal of a device while it is busy.
@@ -418,6 +496,8 @@ typedef struct _DEVICE_EXTENSION
     // Handle to running worker thread
     //
     HANDLE WorkerThread;
+    PUCHAR WorkerBuffer;
+    volatile bool StopWorker;
 
     //
     // must synchronize paging path notifications
@@ -435,6 +515,18 @@ typedef struct _DEVICE_EXTENSION
     PIRP CompletingIrp;
 
 } DEVICE_EXTENSION, *PDEVICE_EXTENSION;
+
+// Only the worker records failures of writes already acknowledged to
+// the caller. A subsequent successful transfer cannot repair lost data.
+inline void
+AIMWrFltrRecordDelayedWriteFailure(PDEVICE_EXTENSION DeviceExtension, NTSTATUS Status)
+{
+    if (!DeviceExtension->Statistics.DelayWriteFailed)
+    {
+        DeviceExtension->Statistics.LastErrorCode = Status;
+        DeviceExtension->Statistics.DelayWriteFailed = TRUE;
+    }
+}
 
 typedef struct _CACHED_IRP
 {
@@ -583,6 +675,17 @@ typedef struct _CACHED_IRP
 
 } CACHED_IRP, *PCACHED_IRP;
 
+NTSTATUS AIMWrFltrQueueMutation(PDEVICE_EXTENSION Device, PCACHED_IRP Item);
+NTSTATUS AIMWrFltrBeginDirectMutation(PDEVICE_EXTENSION Device);
+void AIMWrFltrEndDirectMutation(PDEVICE_EXTENSION Device, bool DeleteOnClose = false);
+bool AIMWrFltrClaimPreparationLocked(PDEVICE_EXTENSION Device, PLIST_ENTRY& Entry);
+#ifdef AIMWRFLTR_OVERLAY_REGISTRATION
+bool AIMWrFltrVerifyBinding(PDEVICE_EXTENSION Device);
+DRIVER_DISPATCH AIMWrFltrOwnerDispatch;
+#endif
+NTSTATUS AIMWrFltrRunPreparation(PDEVICE_EXTENSION Device, PCACHED_IRP Item);
+void AIMWrFltrBeginRemoval(PDEVICE_EXTENSION Device, bool Surprise);
+
 //
 // Function to free a driver allocated IRP, including unlocking and
 // freeing all MDLs assigned to the IRP.
@@ -626,6 +729,7 @@ typedef class SCATTERED_IRP
     volatile LONG_PTR BytesCompleted;
 
     PIO_REMOVE_LOCK RemoveLock;
+    PDEVICE_EXTENSION DirectMutation;
 
     PUCHAR SystemBuffer;
 
@@ -635,6 +739,12 @@ typedef class SCATTERED_IRP
 
     ~SCATTERED_IRP()
     {
+        if (DirectMutation != NULL)
+        {
+            // The final scatter reference covers synchronous completion,
+            // pending lower I/O and failure to construct a partial IRP.
+            AIMWrFltrEndDirectMutation(DirectMutation);
+        }
         OriginalIrp->IoStatus.Status = LastFailedStatus;
 
         if (NT_SUCCESS(LastFailedStatus))
@@ -678,7 +788,8 @@ public:
         PDEVICE_OBJECT OriginalDeviceObject,
         PIRP OriginalIrp,
         PIO_REMOVE_LOCK RemoveLock,
-        PUCHAR SystemBuffer = NULL)
+        PUCHAR SystemBuffer = NULL,
+        PDEVICE_EXTENSION Mutation = NULL)
     {
         //
         // Acquire the remove lock so that device will not be removed while
@@ -693,10 +804,24 @@ public:
             return status;
         }
 
+        if (Mutation != NULL)
+        {
+            status = AIMWrFltrBeginDirectMutation(Mutation);
+            if (!NT_SUCCESS(status))
+            {
+                IoReleaseRemoveLock(RemoveLock, OriginalIrp);
+                return status;
+            }
+        }
+
         *Object = new SCATTERED_IRP;
 
         if (*Object == NULL)
         {
+            if (Mutation != NULL)
+            {
+                AIMWrFltrEndDirectMutation(Mutation);
+            }
             DbgPrint(__FUNCTION__ ": Memory allocation error.\n");
 
             IoReleaseRemoveLock(RemoveLock, OriginalIrp);
@@ -707,6 +832,7 @@ public:
         (*Object)->OriginalIrp = OriginalIrp;
         (*Object)->OriginalDeviceObject = OriginalDeviceObject;
         (*Object)->RemoveLock = RemoveLock;
+        (*Object)->DirectMutation = Mutation;
         (*Object)->ScatterCount = 1;
         (*Object)->SystemBuffer = SystemBuffer;
 
@@ -862,7 +988,12 @@ extern "C"
         AIMWrFltrSyncFilterWithTarget(IN PDEVICE_OBJECT FilterDevice,
             IN PDEVICE_OBJECT TargetDevice);
 
-    VOID
+    _IRQL_requires_(PASSIVE_LEVEL)
+    NTSTATUS
+        AIMWrFltrSaveDiffDevice(IN PDEVICE_EXTENSION DeviceExtension,
+            OUT PULONG FailedOperation);
+
+    NTSTATUS
         AIMWrFltrCleanupDevice(IN PDEVICE_EXTENSION DeviceExtension);
 
     NTSTATUS

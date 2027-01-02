@@ -16,18 +16,15 @@
 
 #include <common.h>
 
+#ifdef AIMWRFLTR_OVERLAY_REGISTRATION
+#include <wdmsec.h>
+#include "overlaybinding.inl"
+#include "ownerdevice.inl"
+#endif
+
 #if DBG
 #pragma warning(disable: 28175)
 #endif
-
-const UCHAR diff_file_magic[FIELD_SIZE(AIMWRFLTR_VBR_HEAD_FIELDS, Magic)] =
-{ 0xF4, 0xEB, 0xFD, 0x00, 0x00, 0x00, 0x00, 'A', 'I', 'M', 'W', 'r', 'F', 'l', 't', 'r' };
-
-const USHORT vbr_signature = 0xAA55;
-
-const ULONG major_version = 1UL;
-
-const ULONG minor_version = 0UL;
 
 HANDLE AIMWrFltrParametersKey = NULL;
 PKEVENT AIMWrFltrDiffFullEvent = NULL;
@@ -309,6 +306,7 @@ STATUS_SUCCESS if successful
     //
 
     DriverObject->MajorFunction[IRP_MJ_CREATE] = AIMWrFltrCreate;
+    DriverObject->MajorFunction[IRP_MJ_CLEANUP] = AIMWrFltrCleanup;
 
     DriverObject->MajorFunction[IRP_MJ_READ] = AIMWrFltrRead;
     DriverObject->MajorFunction[IRP_MJ_WRITE] = AIMWrFltrWrite;
@@ -318,6 +316,14 @@ STATUS_SUCCESS if successful
     DriverObject->MajorFunction[IRP_MJ_FLUSH_BUFFERS] = AIMWrFltrFlushBuffers;
 
     DriverObject->MajorFunction[IRP_MJ_PNP] = AIMWrFltrPnp;
+
+#ifdef AIMWRFLTR_OVERLAY_REGISTRATION
+    for (ulIndex = 0; ulIndex <= IRP_MJ_MAXIMUM_FUNCTION; ++ulIndex)
+    {
+        AIMWrFltrDiskDispatch[ulIndex] = DriverObject->MajorFunction[ulIndex];
+        DriverObject->MajorFunction[ulIndex] = AIMWrFltrDispatch;
+    }
+#endif
 
     DriverObject->DriverExtension->AddDevice = AIMWrFltrAddDevice;
 
@@ -354,119 +360,7 @@ AIMWrFltrSyncFilterWithTarget(IN PDEVICE_OBJECT FilterDevice,
     FilterDevice->Characteristics |= prop_flags;
 }
 
-NTSTATUS
-AIMWrFltSaveDiffHeader(IN PDEVICE_EXTENSION DeviceExtension)
-{
-    LARGE_INTEGER offset = { 0 };
-    IO_STATUS_BLOCK io_status;
-
-    offset.QuadPart = 0;
-
-    NTSTATUS status = AIMWrFltrSynchronousReadWrite(
-        DeviceExtension->DiffDeviceObject,
-        DeviceExtension->DiffFileObject,
-        IRP_MJ_WRITE,
-        DeviceExtension->Statistics.DiffDeviceVbr.Raw.Bytes,
-        sizeof(DeviceExtension->Statistics.DiffDeviceVbr),
-        &offset,
-        NULL,
-        &io_status);
-
-    if (!NT_SUCCESS(status) || io_status.Information !=
-        sizeof(DeviceExtension->Statistics.DiffDeviceVbr))
-    {
-        DbgPrint(__FUNCTION__ ": Error writing diff file header: %#x\n", status);
-        return status;
-    }
-
-    offset.QuadPart =
-        DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.OffsetToAllocationTable;
-
-    ULONG alloc_table_size = (ULONG)DeviceExtension->Statistics.
-        DiffDeviceVbr.Fields.Head.AllocationTableBlocks << DIFF_BLOCK_BITS;
-
-    status = AIMWrFltrSynchronousReadWrite(
-        DeviceExtension->DiffDeviceObject,
-        DeviceExtension->DiffFileObject,
-        IRP_MJ_WRITE,
-        (PVOID)DeviceExtension->AllocationTable,
-        alloc_table_size,
-        &offset,
-        NULL,
-        &io_status);
-
-    if (io_status.Information != alloc_table_size || !NT_SUCCESS(status))
-    {
-        DbgPrint(__FUNCTION__ ": Error writing diff allocation table: %#x\n", status);
-        return status;
-    }
-
-    return STATUS_SUCCESS;
-}
-
-VOID
-AIMWrFltrCleanupDevice(IN PDEVICE_EXTENSION DeviceExtension)
-{
-#ifndef DBG
-    PAGED_CODE();
-#endif
-
-    if (DeviceExtension->WorkerThread != NULL)
-    {
-#if DBG
-
-        KIRQL current_irql = PASSIVE_LEVEL;
-        KLOCK_QUEUE_HANDLE lock_handle = { 0 };
-        ULONG items_in_queue = 0;
-
-        AIMWrFltrAcquireLock(&DeviceExtension->ListLock, &lock_handle,
-            current_irql);
-
-        for (PLIST_ENTRY entry = DeviceExtension->ListHead.Flink;
-            entry != &DeviceExtension->ListHead;
-            entry = entry->Flink)
-        {
-            items_in_queue++;
-        }
-        
-        AIMWrFltrReleaseLock(&lock_handle, &current_irql);
-
-        DbgPrint(__FUNCTION__ ": Shutting down worker thread with %i items in queue\n",
-            items_in_queue);
-
-#endif
-
-        DeviceExtension->ShutdownThread = true;
-        KeSetEvent(&DeviceExtension->ListEvent, 0, FALSE);
-        ZwWaitForSingleObject(DeviceExtension->WorkerThread, FALSE, NULL);
-        ZwClose(DeviceExtension->WorkerThread);
-        DeviceExtension->WorkerThread = NULL;
-    }
-
-    if (DeviceExtension->AllocationTable != NULL &&
-        DeviceExtension->Statistics.Initialized)
-    {
-        AIMWrFltSaveDiffHeader(DeviceExtension);
-
-        delete[] DeviceExtension->AllocationTable;
-        DeviceExtension->AllocationTable = NULL;
-    }
-
-    if (DeviceExtension->DiffFileObject != NULL)
-    {
-        ObDereferenceObject(DeviceExtension->DiffFileObject);
-        DeviceExtension->DiffDeviceObject = NULL;
-        DeviceExtension->DiffFileObject = NULL;
-    }
-
-    if (DeviceExtension->DiffDeviceHandle != NULL)
-    {
-        IO_STATUS_BLOCK io_status;
-        ZwFlushBuffersFile(DeviceExtension->DiffDeviceHandle, &io_status);
-        ZwClose(DeviceExtension->DiffDeviceHandle);
-        DeviceExtension->DiffDeviceHandle = NULL;
-    }
-}
+#include "diffmetadata.inl"
 
 NTSTATUS
 AIMWrFltrGetDiffDevicePath(IN PUNICODE_STRING MountDevName,
@@ -690,137 +584,6 @@ AIMWrFltrSynchronousReadWrite(
 
 
 NTSTATUS
-AIMWrFltrReadDiffDeviceVbr(IN PDEVICE_EXTENSION DeviceExtension)
-{
-    // Read diff volume VBR
-    if (*(PULONGLONG)DeviceExtension->Statistics.DiffDeviceVbr.Raw.Bytes == 0)
-    {
-        LARGE_INTEGER lower_offset = { 0 };
-
-        IO_STATUS_BLOCK io_status;
-
-        NTSTATUS status = AIMWrFltrSynchronousReadWrite(
-            DeviceExtension->DiffDeviceObject,
-            DeviceExtension->DiffFileObject,
-            IRP_MJ_READ,
-            DeviceExtension->Statistics.DiffDeviceVbr.Raw.Bytes,
-            sizeof(DeviceExtension->Statistics.DiffDeviceVbr),
-            &lower_offset,
-            NULL,
-            &io_status);
-
-        if (!NT_SUCCESS(status) && status != STATUS_END_OF_FILE)
-        {
-            DbgPrint(__FUNCTION__ ": Error reading diff device for %p: 0x%X\n",
-                DeviceExtension->DeviceObject, status);
-
-#if DBG
-            if (!KD_REFRESH_DEBUGGER_NOT_PRESENT)
-                DbgBreakPoint();
-#endif
-
-            DeviceExtension->Statistics.LastErrorCode = status;
-
-            return status;
-        }
-
-        if (io_status.Information !=
-            sizeof(DeviceExtension->Statistics.DiffDeviceVbr))
-        {
-            RtlZeroMemory(
-                DeviceExtension->Statistics.DiffDeviceVbr.Raw.Bytes +
-                io_status.Information,
-                sizeof(DeviceExtension->Statistics.DiffDeviceVbr) -
-                io_status.Information);
-        }
-
-        // If this is the wrong file type = VBR magic mismatch
-        if (RtlCompareMemoryUlong(
-            DeviceExtension->Statistics.DiffDeviceVbr.Raw.Bytes,
-            sizeof(DeviceExtension->Statistics.DiffDeviceVbr), 0) !=
-            sizeof(DeviceExtension->Statistics.DiffDeviceVbr) &&
-            ((DeviceExtension->Statistics.DiffDeviceVbr.Fields.Foot.
-                VbrSignature != vbr_signature) ||
-                !RtlEqualMemory(diff_file_magic,
-                    DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.
-                    Magic, sizeof(diff_file_magic)) ||
-                DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.
-                DiffBlockBits != DIFF_BLOCK_BITS))
-        {
-            DbgPrint(__FUNCTION__ ": Diff device VBR for %p is invalid.\n",
-                DeviceExtension->DeviceObject);
-
-#if DBG
-            if (!KD_REFRESH_DEBUGGER_NOT_PRESENT)
-                DbgBreakPoint();
-#endif
-
-            DeviceExtension->Statistics.LastErrorCode = STATUS_WRONG_VOLUME;
-
-            if (DeviceExtension->DiffDeviceHandle != NULL)
-            {
-                ZwClose(DeviceExtension->DiffDeviceHandle);
-                DeviceExtension->DiffDeviceHandle = NULL;
-            }
-
-            ObDereferenceObject(DeviceExtension->DiffFileObject);
-            DeviceExtension->DiffFileObject = NULL;
-            DeviceExtension->DiffDeviceObject = NULL;
-
-            return STATUS_WRONG_VOLUME;
-        }
-
-        if (DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.
-            MajorVersion != major_version)
-        {
-            DbgPrint(__FUNCTION__ ": Overwriting incompatible version. Found in VBR %i:%i, expected %i:%i.\n",
-                DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.
-                MajorVersion,
-                DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.
-                MinorVersion,
-                major_version,
-                minor_version);
-
-            RtlZeroMemory(DeviceExtension->Statistics.DiffDeviceVbr.Raw.Bytes,
-                sizeof(DeviceExtension->Statistics.DiffDeviceVbr));
-        }
-        else if (DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.
-            MinorVersion != minor_version)
-        {
-            DbgPrint(__FUNCTION__ ": Minor version mismatch. Found in VBR %i:%i, expected %i:%i.\n",
-                DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.
-                MajorVersion,
-                DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.
-                MinorVersion,
-                major_version,
-                minor_version);
-        }
-
-        RtlCopyMemory(DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.
-            Magic, diff_file_magic, sizeof(diff_file_magic));
-
-        DeviceExtension->Statistics.DiffDeviceVbr.Fields.Foot.VbrSignature =
-            vbr_signature;
-
-        DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.MajorVersion =
-            major_version;
-
-        DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.DiffBlockBits =
-            DIFF_BLOCK_BITS;
-
-        if (DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.
-            OffsetToAllocationTable == 0)
-        {
-            DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.
-                OffsetToAllocationTable = DIFF_BLOCK_SIZE;
-        }
-    }
-
-    return STATUS_SUCCESS;
-}
-
-
-NTSTATUS
 AIMWrFltrOpenDiffDevice(IN PDEVICE_EXTENSION DeviceExtension,
     IN PUNICODE_STRING DiffDevicePath)
 {
@@ -1022,260 +785,13 @@ AIMWrFltrInitializePhDskMntDiffDevice(IN PDEVICE_EXTENSION DeviceExtension,
 }
 
 NTSTATUS
-AIMWrFltrInitializeDiffDeviceUnsafe(IN PDEVICE_EXTENSION DeviceExtension)
-{
-    NTSTATUS status;
-
-    if (!DeviceExtension->Statistics.IsProtected)
-    {
-        DbgPrint(__FUNCTION__ ": Diff init called for not-protected volume. Previous calls may have failed.\n");
-        return STATUS_SUCCESS;
-    }
-    
-    // Query diff device alignment requirements
-    if (DeviceExtension->DiffDeviceSectorSize == 0)
-    {
-        if (DeviceExtension->DiffDeviceObject->SectorSize >= 512)
-        {
-            DeviceExtension->DiffDeviceSectorSize =
-                DeviceExtension->DiffDeviceObject->SectorSize;
-        }
-#if NTDDI_VERSION >= NTDDI_WIN7 && !defined(_M_IA64)
-        else
-        {
-            IO_STATUS_BLOCK io_status;
-            FILE_FS_SECTOR_SIZE_INFORMATION ssi = { 0 };
-
-            status = ZwQueryVolumeInformationFile(
-                DeviceExtension->DiffDeviceHandle,
-                &io_status,
-                &ssi,
-                sizeof ssi,
-                FileFsSectorSizeInformation);
-
-            if (NT_SUCCESS(status))
-            {
-                DeviceExtension->DiffDeviceSectorSize = ssi.FileSystemEffectivePhysicalBytesPerSectorForAtomicity;
-            }
-            else
-            {
-                DbgPrint(__FUNCTION__ ": Error querying diff device sector alignment requirements: %#x.\n",
-                    status);
-
-                DeviceExtension->Statistics.LastErrorCode = status;
-            }
-        }
-#endif
-    }
-
-    // Query volume size
-    if (DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.Size.QuadPart ==
-        0)
-    {
-        GET_LENGTH_INFORMATION length = { 0 };
-
-        status = AIMWrFltrSynchronousDeviceControl(
-            DeviceExtension->TargetDeviceObject,
-            NULL,
-            IRP_MJ_DEVICE_CONTROL,
-            IOCTL_DISK_GET_LENGTH_INFO,
-            &length,
-            0,
-            sizeof length);
-
-        if (!NT_SUCCESS(status))
-        {
-            KdPrint((__FUNCTION__ ": Error querying volume size: %#x.\n",
-                status));
-
-            DeviceExtension->Statistics.LastErrorCode = status;
-
-            // No point doing more work here right now. Continue next time this
-            // function is called, when underlying device is started and ready.
-            return status;
-        }
-
-        DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.Size =
-            length.Length;
-    }
-
-    //KdBreakPoint();
-
-    ULONGLONG number_of_blocks = DIFF_GET_NUMBER_OF_BLOCKS(
-        DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.Size.
-        QuadPart);
-
-    DeviceExtension->Statistics.DiffDeviceVbr.Fields.
-        Head.AllocationTableBlocks = (LONG)
-        DIFF_GET_NUMBER_OF_BLOCKS(sizeof(LONG) * number_of_blocks) + 1;
-
-    DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.
-        SizeOfAllocationTable = (LONGLONG)DeviceExtension->Statistics.
-        DiffDeviceVbr.Fields.Head.AllocationTableBlocks <<
-        (DIFF_BLOCK_BITS - SECTOR_BITS);
-
-    LONGLONG free_offset = DIFF_BLOCK_SIZE;
-
-    if (DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.
-        OffsetToLogData > free_offset)
-    {
-        free_offset = DeviceExtension->Statistics.DiffDeviceVbr.Fields.
-            Head.OffsetToLogData + DeviceExtension->Statistics.
-            DiffDeviceVbr.Fields.Head.SizeOfLogData;
-    }
-
-    if (DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.
-        OffsetToPrivateData > free_offset)
-    {
-        free_offset = DeviceExtension->Statistics.DiffDeviceVbr.Fields.
-            Head.OffsetToPrivateData + DeviceExtension->Statistics.
-            DiffDeviceVbr.Fields.Head.SizeOfPrivateData;
-    }
-
-    free_offset <<= SECTOR_BITS;
-
-    free_offset = (free_offset + DIFF_BLOCK_OFFSET_MASK) &
-        DIFF_BLOCK_BASE_MASK;
-
-    free_offset >>= SECTOR_BITS;
-
-    DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.
-        OffsetToAllocationTable = free_offset;
-
-    DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.
-        OffsetToFirstAllocatedBlock = DeviceExtension->Statistics.
-        DiffDeviceVbr.Fields.Head.OffsetToAllocationTable +
-        DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.
-        SizeOfAllocationTable;
-
-    if (DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.
-        LastAllocatedBlock == 0)
-    {
-        DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.
-            LastAllocatedBlock = (LONG)
-            (DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.
-                OffsetToFirstAllocatedBlock >>
-                (DIFF_BLOCK_BITS - SECTOR_BITS));
-    }
-
-    LARGE_INTEGER lower_offset = { 0 };
-
-    IO_STATUS_BLOCK io_status;
-
-    status = AIMWrFltrSynchronousReadWrite(
-        DeviceExtension->DiffDeviceObject,
-        DeviceExtension->DiffFileObject,
-        IRP_MJ_WRITE,
-        DeviceExtension->Statistics.DiffDeviceVbr.Raw.Bytes,
-        sizeof(DeviceExtension->Statistics.DiffDeviceVbr),
-        &lower_offset,
-        NULL,
-        &io_status);
-
-    if (!NT_SUCCESS(status) ||
-        io_status.Information !=
-        sizeof(DeviceExtension->Statistics.DiffDeviceVbr))
-    {
-        DbgPrint(__FUNCTION__ ": Error writing diff device for %p: 0x%X\n",
-            DeviceExtension->DeviceObject, status);
-    }
-
-    // Create allocation table
-    if (DeviceExtension->AllocationTable == NULL)
-    {
-        LONG alloc_table_blocks = (LONG)
-            DIFF_GET_NUMBER_OF_BLOCKS(sizeof(LONG) * number_of_blocks) + 1;
-
-        if ((number_of_blocks + alloc_table_blocks) >= MAXLONG)
-        {
-            DbgPrint(__FUNCTION__ ": FATAL: Filtered volume is %I64u bytes which is too large. Max = %I64u.\n",
-                DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.Size.QuadPart,
-                ((LONGLONG)MAXLONG - 1) << DIFF_BLOCK_BITS);
-
-#if DBG
-            if (!KD_REFRESH_DEBUGGER_NOT_PRESENT)
-                DbgBreakPoint();
-#endif
-
-            status = STATUS_NOT_SUPPORTED;
-
-            DeviceExtension->Statistics.LastErrorCode = status;
-
-            return status;
-        }
-
-        DeviceExtension->AllocationTable = new LONG[
-            (size_t)alloc_table_blocks << DIFF_BLOCK_BITS];
-
-        if (DeviceExtension->AllocationTable == NULL)
-        {
-            DbgPrint(
-                __FUNCTION__ ": Memory allocation error.\n");
-
-#if DBG
-            if (!KD_REFRESH_DEBUGGER_NOT_PRESENT)
-                DbgBreakPoint();
-#endif
-
-            status = STATUS_INSUFFICIENT_RESOURCES;
-
-            DeviceExtension->Statistics.LastErrorCode = status;
-
-            return status;
-        }
-
-        lower_offset.QuadPart =
-            DeviceExtension->Statistics.DiffDeviceVbr.Fields.Head.
-            OffsetToAllocationTable;
-
-        status = AIMWrFltrSynchronousReadWrite(
-            DeviceExtension->DiffDeviceObject,
-            DeviceExtension->DiffFileObject,
-            IRP_MJ_READ,
-            (PVOID)DeviceExtension->AllocationTable,
-            (ULONG)alloc_table_blocks << DIFF_BLOCK_BITS,
-            &lower_offset,
-            NULL,
-            &io_status);
-
-        if (!NT_SUCCESS(status) && status != STATUS_END_OF_FILE)
-        {
-            DbgPrint(
-                __FUNCTION__ ": Error reading diff device for %p: 0x%X\n",
-                DeviceExtension->DeviceObject, status);
-
-#if DBG
-            if (!KD_REFRESH_DEBUGGER_NOT_PRESENT)
-                DbgBreakPoint();
-#endif
-
-            DeviceExtension->Statistics.LastErrorCode = status;
-
-            return status;
-        }
-
-        if (io_status.Information !=
-            ((ULONG_PTR)alloc_table_blocks << DIFF_BLOCK_BITS))
-        {
-            RtlZeroMemory((PUCHAR)DeviceExtension->AllocationTable +
-                io_status.Information,
-                ((ULONG_PTR)alloc_table_blocks << DIFF_BLOCK_BITS) -
-                io_status.Information);
-        }
-    }
-
-    DeviceExtension->Statistics.Initialized = TRUE;
-
-    status = STATUS_SUCCESS;
-
-    DeviceExtension->Statistics.LastErrorCode = status;
-
-    return status;
-}
-
-NTSTATUS
 AIMWrFltrInitializeDiffDevice(IN PDEVICE_EXTENSION DeviceExtension)
 {
+    if (!NT_SUCCESS(DeviceExtension->DiffInitializationError))
+    {
+        return DeviceExtension->DiffInitializationError;
+    }
+
     KeAcquireGuardedMutex(&DeviceExtension->InitializationMutex);
 
     //static LARGE_INTEGER wait_timeout = { 0 };
@@ -1458,6 +974,10 @@ AIMWrFltrAddDevice(IN PDRIVER_OBJECT DriverObject,
     UNICODE_STRING diff_device_path = { 0 };
     PSRB_IMSCSI_CREATE_DATA create_data = NULL;
     HANDLE diff_device_handle = NULL;
+#ifdef AIMWRFLTR_OVERLAY_REGISTRATION
+    IMSCSI_OVERLAY_BINDING binding = {};
+    bool probed = false;
+#endif
 
     // Query SCSI address
 #pragma warning(suppress: 28175)
@@ -1493,6 +1013,11 @@ AIMWrFltrAddDevice(IN PDRIVER_OBJECT DriverObject,
         create_data->Fields.DeviceNumber.PathId = scsi_address.PathId;
         create_data->Fields.DeviceNumber.TargetId = scsi_address.TargetId;
         create_data->Fields.DeviceNumber.Lun = scsi_address.Lun;
+#ifdef AIMWRFLTR_OVERLAY_REGISTRATION
+        // Capture the incarnation BEFORE obtaining the legacy handle.
+        probed = AIMWrFltrProbeBinding(PhysicalDeviceObject, scsi_address.PortNumber,
+            create_data->Fields.DeviceNumber.LongNumber, binding);
+#endif
 
         IO_STATUS_BLOCK io_status;
 
@@ -1693,6 +1218,15 @@ AIMWrFltrAddDevice(IN PDRIVER_OBJECT DriverObject,
         }
     }
 
+    if (!NT_SUCCESS(status))
+    {
+        // Keep the requested protection in effect and expose the failure
+        // through GET_DEVICE_DATA. Never pass writes through to the source.
+        AIMWrFltrFailInitialization(device_extension, status);
+        AIMWrFltrCleanupDevice(device_extension);
+        device_extension->Statistics.IsProtected = TRUE;
+    }
+
     device_extension->TargetDeviceObject =
         IoAttachDeviceToDeviceStack(filter_device_object,
             PhysicalDeviceObject);
@@ -1750,15 +1284,23 @@ AIMWrFltrAddDevice(IN PDRIVER_OBJECT DriverObject,
         device_extension->SectorPower = SECTOR_BITS;
     }
 
-    if (device_extension->Statistics.IsProtected)
+    if (device_extension->Statistics.IsProtected &&
+        NT_SUCCESS(device_extension->DiffInitializationError))
     {
-        status = PsCreateSystemThread(&device_extension->WorkerThread,
-            (ACCESS_MASK)0L,
-            NULL,
-            NULL,
-            NULL,
-            AIMWrFltrDeviceWorkerThread,
-            device_extension);
+        // Allocate before accepting requests. A worker that exits on
+        // allocation failure could otherwise strand queued remove locks.
+        device_extension->WorkerBuffer = (PUCHAR)ExAllocateNonPagedPool(DIFF_BLOCK_SIZE);
+        if (device_extension->WorkerBuffer == NULL)
+        {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+        }
+        else
+        {
+            RtlZeroMemory(device_extension->WorkerBuffer, DIFF_BLOCK_SIZE);
+            status = PsCreateSystemThread(&device_extension->WorkerThread,
+                SYNCHRONIZE, NULL, NULL, NULL, AIMWrFltrDeviceWorkerThread,
+                device_extension);
+        }
 
         if (!NT_SUCCESS(status))
         {
@@ -1775,6 +1317,14 @@ AIMWrFltrAddDevice(IN PDRIVER_OBJECT DriverObject,
             return status;
         }
     }
+
+#ifdef AIMWRFLTR_OVERLAY_REGISTRATION
+    if (probed)
+    {
+        AIMWrFltrRegisterBinding(device_extension, binding);
+        AIMWrFltrPublishOwnerDevice(DriverObject, device_extension);
+    }
+#endif
 
     //
     // default to DO_POWER_PAGABLE
@@ -1926,8 +1476,7 @@ NTSTATUS
 
 #endif
 
-        device_extension->SurpriseRemoveDeviceSent = true;
-        device_extension->ShutdownThread = true;
+        AIMWrFltrBeginRemoval(device_extension, true);
 
         status = AIMWrFltrSendToNextDriver(DeviceObject, Irp);
 
@@ -2083,7 +1632,7 @@ Status of removing the device
 
     PDEVICE_EXTENSION device_extension = (PDEVICE_EXTENSION)DeviceObject->DeviceExtension;
 
-    device_extension->ShutdownThread = true;
+    AIMWrFltrBeginRemoval(device_extension, false);
 
     KdPrint((__FUNCTION__ ": Waiting for remove lock completion.\n"));
 
@@ -2092,6 +1641,10 @@ Status of removing the device
     // have completed
     //
     IoReleaseRemoveLockAndWait(&device_extension->RemoveLock, Irp);
+#ifdef AIMWRFLTR_OVERLAY_REGISTRATION
+    AIMWrFltrDeleteOwnerDevice(device_extension);
+    device_extension->Binding.Release();
+#endif
 
     //
     // Forward the Removal Irp below as per the DDK
@@ -2109,7 +1662,13 @@ Status of removing the device
 
     KdPrint((__FUNCTION__ ": Detached from device stack, cleaning up.\n"));
 
-    AIMWrFltrCleanupDevice(device_extension);
+    // IRP_MN_REMOVE_DEVICE has already been forwarded and cannot be
+    // failed. Record the independent cleanup outcome before deletion.
+    NTSTATUS cleanup_status = AIMWrFltrCleanupDevice(device_extension);
+    if (!NT_SUCCESS(cleanup_status))
+    {
+        DbgPrint(__FUNCTION__ ": Failed to finalize overlay: %#x\n", cleanup_status);
+    }
 
     KdPrint((__FUNCTION__ ": Deleting device object %p.\n", DeviceObject));
 

@@ -49,6 +49,14 @@ public class ScsiAdapter : DeviceObject
 
     public uint DeviceInstance { get; }
 
+    /// <summary>
+    /// Require driver-confirmed persistence and removal for retained overlays during safe removal,
+    /// including retries, service-owned disks and mount rollback. Defaults to legacy cleanup for
+    /// compatibility with existing stacks. When enabled, unsupported or unavailable confirmation
+    /// stops the attempt. Direct <see cref="RemoveDevice"/> calls and explicit force are unaffected.
+    /// </summary>
+    public bool RequireOverlayConfirmation { get; init; }
+
     private static SafeFileHandle? OpenAdapterHandle(string ntdevice, uint devInst)
     {
         SafeFileHandle handle;
@@ -184,34 +192,15 @@ public class ScsiAdapter : DeviceObject
     /// Retrieves a list of virtual disks on this adapter. Each element in returned list holds device number of an existing
     /// virtual disk.
     /// </summary>
-    public IEnumerable<uint> EnumerateDevices()
+    public IEnumerable<uint> EnumerateDevices() => GetDeviceList();
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<uint, AdapterAssignments> assignments = new();
+
+    private DeviceProperties? QueryAssignment(uint number)
     {
-        var buffer = ArrayPool<byte>.Shared.Rent(65536);
-        try
-        {
-            var responseLength = NativeFileIO.PhDiskMntCtl.SendSrbIoControl(SafeFileHandle, NativeFileIO.PhDiskMntCtl.SMP_IMSCSI_QUERY_ADAPTER, 0U, buffer, out var ReturnCode);
-
-            if (ReturnCode != 0)
-            {
-                throw NativeFileIO.GetExceptionForNtStatus(ReturnCode);
-            }
-
-            var NumberOfDevices = MemoryMarshal.Read<int>(buffer);
-
-            if (NumberOfDevices == 0)
-            {
-                yield break;
-            }
-
-            for (var i = sizeof(uint); i <= NumberOfDevices * sizeof(uint); i += sizeof(uint))
-            {
-                yield return MemoryMarshal.Read<uint>(buffer.AsSpan(i, sizeof(uint)));
-            }
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
-        }
+        var device = QueryDevice(number);
+        // A listed zero-size reply may still be initializing. Only a complete list confirms absence.
+        return device.DiskSize == 0 && Array.IndexOf(GetDeviceList(), number) < 0 ? null : device;
     }
 
     /// <summary>
@@ -230,22 +219,60 @@ public class ScsiAdapter : DeviceObject
                 throw NativeFileIO.GetExceptionForNtStatus(ReturnCode);
             }
 
-            var NumberOfDevices = MemoryMarshal.Read<int>(buffer);
-
-            if (NumberOfDevices == 0)
-            {
-                return [];
-            }
-
-            var array = MemoryMarshal.Cast<byte, uint>(buffer.AsSpan(sizeof(uint), NumberOfDevices * sizeof(uint)))
-                .ToArray();
-
-            return array;
+            return ParseDeviceList(buffer.AsSpan(0, responseLength));
         }
         finally
         {
             ArrayPool<byte>.Shared.Return(buffer);
         }
+    }
+
+    internal static uint[] ParseDeviceList(ReadOnlySpan<byte> reply)
+    {
+        if (reply.Length < sizeof(int))
+        {
+            throw new InvalidDataException("Missing adapter device count.");
+        }
+
+        var count = MemoryMarshal.Read<int>(reply);
+        if (count < 0 || count > (reply.Length - sizeof(int)) / sizeof(uint))
+        {
+            throw new InvalidDataException("Incomplete adapter device list.");
+        }
+
+        return MemoryMarshal.Cast<byte, uint>(reply.Slice(sizeof(int), count * sizeof(uint))).ToArray();
+    }
+
+    internal static bool OverlayReady(bool isProtected, bool initialized, int error)
+    {
+        if (isProtected && initialized)
+        {
+            return true;
+        }
+
+        if (error != 0)
+        {
+            throw new IOException("Write overlay initialization failed.", NativeFileIO.GetExceptionForNtStatus(error));
+        }
+
+        if (!isProtected)
+        {
+            throw new IOException("The attached write filter has no active overlay configuration.");
+        }
+
+        return false;
+    }
+
+    internal static IDisposable InstallTemporaryFilter(Func<bool> add, Action remove)
+    {
+        // A pre-existing class entry can be left by a crashed mount. Always clear it.
+        add();
+        return new TemporaryFilter(remove);
+    }
+
+    private sealed class TemporaryFilter(Action remove) : IDisposable
+    {
+        public void Dispose() => remove();
     }
 
     /// <summary>
@@ -328,7 +355,20 @@ public class ScsiAdapter : DeviceObject
                              string? WriteOverlayFilename,
                              bool WriteOverlayNativePath,
                              ref uint DeviceNumber)
+        => CreateDevice(DiskSize, BytesPerSector, ImageOffset, Flags, Filename, NativePath,
+                        WriteOverlayFilename, WriteOverlayNativePath, ref DeviceNumber, null, default);
+
+    internal static string? EffectiveOverlay(DeviceFlags flags, string? name)
+        => !flags.HasFlag(DeviceFlags.WriteOverlay) ? null
+        : string.IsNullOrWhiteSpace(name) ? throw new ArgumentException("Write overlay requires an image name.", nameof(name))
+        : name;
+
+    internal void CreateDevice(long DiskSize, uint BytesPerSector, long ImageOffset, DeviceFlags Flags,
+                               string? Filename, bool NativePath, string? WriteOverlayFilename,
+                               bool WriteOverlayNativePath, ref uint DeviceNumber,
+                               DeviceAttachment? attachment, CancellationToken token, Action<AdapterAssignments.Assignment>? accept = null)
     {
+        WriteOverlayFilename = EffectiveOverlay(Flags, WriteOverlayFilename);
         // Temporary variable for passing through lambda function
         var devnr = DeviceNumber;
 
@@ -372,7 +412,20 @@ public class ScsiAdapter : DeviceObject
         // Show what we got
         Trace.WriteLine($"ScsiAdapter.CreateDevice: Native filename='{Filename}'");
 
+        token.ThrowIfCancellationRequested();
         GlobalCriticalMutex? write_filter_added = null;
+        IDisposable? temporaryFilter = null;
+        var table = assignments.GetOrAdd(DeviceInstance, static _ => new());
+        AdapterAssignments.Assignment? assignment = null;
+
+        void ReleaseFilter()
+        {
+            var filter = temporaryFilter;
+            temporaryFilter = null;
+            using var mutex = write_filter_added;
+            write_filter_added = null;
+            filter?.Dispose();
+        }
 
         try
         {
@@ -386,9 +439,11 @@ public class ScsiAdapter : DeviceObject
 
                 Trace.WriteLine($"ScsiAdapter.CreateDevice: Thread {Environment.CurrentManagedThreadId} entering global critical section");
 
-                write_filter_added = new GlobalCriticalMutex();
-
-                NativeFileIO.AddFilter(NativeConstants.DiskDriveGuid, "aimwrfltr", addfirst: true);
+                write_filter_added = new GlobalCriticalMutex(token);
+                token.ThrowIfCancellationRequested();
+                temporaryFilter = InstallTemporaryFilter(
+                    () => NativeFileIO.AddFilter(NativeConstants.DiskDriveGuid, "aimwrfltr", addfirst: true),
+                    () => NativeFileIO.RemoveFilter(NativeConstants.DiskDriveGuid, "aimwrfltr"));
             }
 
             // Show what we got
@@ -406,60 +461,61 @@ public class ScsiAdapter : DeviceObject
                 + deviceConfig.FileNameLength
                 + deviceConfig.WriteOverlayFileNameLength);
 
-            MemoryMarshal.Write(buffer, ref deviceConfig);
-
-            if (!string.IsNullOrWhiteSpace(Filename))
+            try
             {
-                MemoryMarshal.AsBytes(Filename.AsSpan())
-                    .CopyTo(buffer.AsSpan(Unsafe.SizeOf<IMSCSI_DEVICE_CONFIGURATION>()));
+                MemoryMarshal.Write(buffer, ref deviceConfig);
+                var header = Unsafe.SizeOf<IMSCSI_DEVICE_CONFIGURATION>();
+                MemoryMarshal.AsBytes(Filename.AsSpan()).CopyTo(buffer.AsSpan(header));
+                MemoryMarshal.AsBytes(WriteOverlayFilename.AsSpan()).CopyTo(buffer.AsSpan(header + deviceConfig.FileNameLength));
+
+                DeviceProperties SubmitNative()
+                {
+                    var length = NativeFileIO.PhDiskMntCtl.SendSrbIoControl(SafeFileHandle,
+                                                                           NativeFileIO.PhDiskMntCtl.SMP_IMSCSI_CREATE_DEVICE,
+                                                                           0U, buffer, out var status);
+                    if (status != 0)
+                    {
+                        throw NativeFileIO.GetExceptionForNtStatus(status);
+                    }
+
+                    var reply = MemoryMarshal.Read<IMSCSI_DEVICE_CONFIGURATION>(buffer.AsSpan(0, length));
+                    return new(reply.DeviceNumber, reply.DiskSize, reply.BytesPerSector, reply.ImageOffset,
+                               (DeviceFlags)reply.Flags, Filename, WriteOverlayFilename);
+                }
+
+                assignment = attachment is null
+                    ? table.Submit(SubmitNative, token)
+                    : attachment.Submit(table, SubmitNative, ref DeviceNumber, token);
+                Flags = assignment.Reply.Flags;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
             }
 
-            if (!string.IsNullOrWhiteSpace(WriteOverlayFilename))
-            {
-                MemoryMarshal.AsBytes(WriteOverlayFilename.AsSpan())
-                    .CopyTo(buffer.AsSpan(Unsafe.SizeOf<IMSCSI_DEVICE_CONFIGURATION>() + deviceConfig.FileNameLength));
-            }
-
-            var responseLength = NativeFileIO.PhDiskMntCtl.SendSrbIoControl(SafeFileHandle,
-                                                                            NativeFileIO.PhDiskMntCtl.SMP_IMSCSI_CREATE_DEVICE,
-                                                                            0U,
-                                                                            buffer,
-                                                                            out var ReturnCode);
-
-            if (ReturnCode != 0)
-            {
-                throw NativeFileIO.GetExceptionForNtStatus(ReturnCode);
-            }
-
-            deviceConfig = MemoryMarshal.Read<IMSCSI_DEVICE_CONFIGURATION>(buffer.AsSpan(0, responseLength));
-
-            DeviceNumber = deviceConfig.DeviceNumber;
-            DiskSize = deviceConfig.DiskSize;
-            BytesPerSector = deviceConfig.BytesPerSector;
-            ImageOffset = deviceConfig.ImageOffset;
-            Flags = (DeviceFlags)deviceConfig.Flags;
-
-            while (!EnumerateDevices().Contains(DeviceNumber))
-            {
-                Trace.WriteLine($"Waiting for new device {DeviceNumber:X6} to be registered by driver...");
-                Thread.Sleep(2500);
-            }
+            token.ThrowIfCancellationRequested();
+            var registered = false;
+            var assigned = assignment ?? throw new IOException("Device assignment missing.");
+            var number = assigned.Reply.DeviceNumber;
+            assigned.VerifyInitial(QueryAssignment, token);
 
             DiskDevice DiskDevice;
 
             var waittime = TimeSpan.FromMilliseconds(500);
-            
-            for(; ;)
+
+            for (; ; )
             {
-                Thread.Sleep(waittime);
+                DeviceAttachment.Pause(waittime, token);
 
                 try
                 {
-                    DiskDevice = OpenDevice(DeviceNumber, FileAccess.Read);
+                    DiskDevice = OpenDevice(number, FileAccess.Read);
                 }
                 catch (DriveNotFoundException ex)
                 {
                     Trace.WriteLine($"Error opening device: {ex.JoinMessages()}");
+                    token.ThrowIfCancellationRequested();
+                    assigned.Verify(QueryAssignment, token: token);
                     waittime += TimeSpan.FromMilliseconds(500);
 
                     Trace.WriteLine("Not ready, rescanning SCSI adapter...");
@@ -476,7 +532,7 @@ public class ScsiAdapter : DeviceObject
                         // Wait at most 20 x 500 msec for device to get initialized by driver
                         for (var i = 1; i <= 20; i++)
                         {
-                            Thread.Sleep(500 * i);
+                            DeviceAttachment.Pause(TimeSpan.FromMilliseconds(500 * i), token);
 
                             if (DiskDevice.DiskSize.GetValueOrDefault(0) != 0)
                             {
@@ -484,53 +540,83 @@ public class ScsiAdapter : DeviceObject
                             }
 
                             Trace.WriteLine("Updating disk properties...");
-                            DiskDevice.UpdateProperties();
+                            assigned.Verify(QueryAssignment, () => DiskDevice.UpdateProperties(), token, attachment);
                         }
                     }
 
-                    if (Flags.HasFlag(DeviceFlags.WriteOverlay) && !string.IsNullOrWhiteSpace(WriteOverlayFilename))
-                    {
-                        var status = DiskDevice.WriteOverlayStatus;
-
-                        if (status.HasValue)
-                        {
-                            Trace.WriteLine($"Write filter attached, {status.Value.UsedDiffSize} differencing bytes used.");
-
-                            break;
-                        }
-
-                        Trace.WriteLine("Write filter not registered. Registering and restarting device...");
-                    }
-                    else
+                    if (!Flags.HasFlag(DeviceFlags.WriteOverlay) || string.IsNullOrWhiteSpace(WriteOverlayFilename))
                     {
                         break;
                     }
+
+                    var result = API.GetWriteOverlayStatus(DiskDevice.SafeFileHandle, out var status);
+                    if (result == 0)
+                    {
+                        if (OverlayReady(status.IsProtected, status.Initialized, status.LastErrorCode))
+                        {
+                            break;
+                        }
+
+                        assigned.Verify(QueryAssignment, token: token);
+                        continue;
+                    }
+
+                    if (result is not (NativeConstants.ERROR_INVALID_FUNCTION or NativeConstants.ERROR_INVALID_PARAMETER
+                        or NativeConstants.ERROR_NOT_SUPPORTED))
+                    {
+                        throw new Win32Exception(result);
+                    }
+
+                    if (registered)
+                    {
+                        throw new IOException("Write filter unavailable after device restart.", new Win32Exception(result));
+                    }
                 }
 
-                try
-                {
-                    API.RegisterWriteFilter(DeviceInstance, DeviceNumber, API.RegisterWriteFilterOperation.Register);
-                }
-                catch (Exception ex)
-                {
-                    RemoveDevice(DeviceNumber);
-                    throw new Exception("Failed to register write filter driver", ex);
-                }
-            }            
-        }
-        finally
-        {
-            if (write_filter_added is not null)
+                token.ThrowIfCancellationRequested();
+                assigned.Verify(QueryAssignment, () =>
+                    API.RegisterWriteFilter(DeviceInstance, number, API.RegisterWriteFilterOperation.Register),
+                    token, attachment);
+                registered = true;
+            }
+
+            ReleaseFilter();
+            token.ThrowIfCancellationRequested();
+            assigned.Verify(QueryAssignment, accept is null ? null : () => accept(assigned), token);
+            if (attachment is null && accept is null)
             {
-                NativeFileIO.RemoveFilter(NativeConstants.DiskDriveGuid, "aimwrfltr");
-
-                Trace.WriteLine($"ScsiAdapter.CreateDevice: Thread {Environment.CurrentManagedThreadId} leaving global critical section");
-
-                write_filter_added.Dispose();
+                DeviceNumber = number;
             }
         }
+        catch (Exception ex)
+        {
+            try
+            {
+                ReleaseFilter();
+            }
+            catch (Exception cleanup)
+            {
+                ex.Data["FilterCleanup"] = cleanup;
+            }
 
-        Trace.WriteLine("CreateDevice done.");
+            // Tracked callers own rollback through Assigned, even on cancellation.
+            if (attachment is null && assignment is not null)
+            {
+                void Undo() => assignment.Rollback(QueryAssignment, RemoveDevice);
+                try
+                {
+                    Undo();
+                }
+                catch (Exception cleanup)
+                {
+                    ex.Data["DeviceCleanup"] = cleanup;
+                    ex.Data["DeviceNumber"] = assignment.Reply.DeviceNumber;
+                    ex.Data["RetryDeviceCleanup"] = (Action)Undo;
+                }
+            }
+
+            throw;
+        }
     }
 
     /// <summary>
@@ -560,290 +646,249 @@ public class ScsiAdapter : DeviceObject
     /// virtual disk. For automatic allocation of device number, pass ScsiAdapter.AutoDeviceNumber.</param>
     /// <param name="cancellationToken"></param>
     /// <returns>Device number for created device.</returns>
-    public async Task<uint> CreateDeviceAsync(long DiskSize,
-                                              uint BytesPerSector,
-                                              long ImageOffset,
-                                              DeviceFlags Flags,
-                                              string Filename,
-                                              bool NativePath,
-                                              string WriteOverlayFilename,
-                                              bool WriteOverlayNativePath,
-                                              uint DeviceNumber,
-                                              CancellationToken cancellationToken)
+    public Task<uint> CreateDeviceAsync(long DiskSize,
+                                        uint BytesPerSector,
+                                        long ImageOffset,
+                                        DeviceFlags Flags,
+                                        string Filename,
+                                        bool NativePath,
+                                        string WriteOverlayFilename,
+                                        bool WriteOverlayNativePath,
+                                        uint DeviceNumber,
+                                        CancellationToken cancellationToken)
     {
-        // Temporary variable for passing through lambda function
-        var devnr = DeviceNumber;
-
-        // Both UInt32.MaxValue and AutoDeviceNumber can be used
-        // for auto-selecting device number, but only AutoDeviceNumber
-        // is accepted by driver.
-        if (devnr == uint.MaxValue)
+        // Use the same ownership boundary for plain and overlay mounts. A named
+        // mutex must be released on the thread that acquired it.
+        return Task.Run(() =>
         {
-            devnr = AutoDeviceNumber;
-        }
-
-        // Translate Win32 path to native NT path that kernel understands
-        if (!string.IsNullOrWhiteSpace(Filename) && !NativePath)
-        {
-            switch (Flags.GetDiskType())
-            {
-                case DeviceFlags.TypeProxy:
-                    switch (Flags.GetProxyType())
-                    {
-                        case DeviceFlags.ProxyTypeSharedMemory:
-                            Filename = $@"\BaseNamedObjects\Global\{Filename}";
-                            break;
-
-                        case DeviceFlags.ProxyTypeComm:
-                        case DeviceFlags.ProxyTypeTCP:
-                            break;
-
-                        default:
-                            Filename = NativeFileIO.GetNtPath(Filename);
-                            break;
-                    }
-
-                    break;
-
-                default:
-                    Filename = NativeFileIO.GetNtPath(Filename);
-                    break;
-            }
-        }
-
-        // Show what we got
-        Trace.WriteLine($"ScsiAdapter.CreateDevice: Native filename='{Filename}'");
-
-        GlobalCriticalMutex? write_filter_added = null;
-
-        try
-        {
-            if (!string.IsNullOrWhiteSpace(WriteOverlayFilename))
-            {
-
-                if (!WriteOverlayNativePath)
-                {
-                    WriteOverlayFilename = NativeFileIO.GetNtPath(WriteOverlayFilename);
-                }
-
-                Trace.WriteLine($"ScsiAdapter.CreateDevice: Thread {Environment.CurrentManagedThreadId} entering global critical section");
-
-                write_filter_added = new GlobalCriticalMutex();
-
-                NativeFileIO.AddFilter(NativeConstants.DiskDriveGuid, "aimwrfltr", addfirst: true);
-            }
-
-            // Show what we got
-            Trace.WriteLine($"ScsiAdapter.CreateDevice: Native write overlay filename='{WriteOverlayFilename}'");
-
-            var deviceConfig = new IMSCSI_DEVICE_CONFIGURATION(deviceNumber: devnr, diskSize: DiskSize,
-                                                               bytesPerSector: BytesPerSector, imageOffset: ImageOffset,
-                                                               flags: (int)Flags,
-                                                               fileNameLength: (ushort)MemoryMarshal.AsBytes(Filename.AsSpan()).Length,
-                                                               writeOverlayFileNameLength: (ushort)MemoryMarshal.AsBytes(WriteOverlayFilename.AsSpan()).Length);
-
-            var requestBuffer = ArrayPool<byte>.Shared.Rent(Unsafe.SizeOf<IMSCSI_DEVICE_CONFIGURATION>()
-                + deviceConfig.FileNameLength
-                + deviceConfig.WriteOverlayFileNameLength);
-
-            MemoryMarshal.Write(requestBuffer, ref deviceConfig);
-
-            if (!string.IsNullOrWhiteSpace(Filename))
-            {
-                MemoryMarshal.AsBytes(Filename.AsSpan())
-                    .CopyTo(requestBuffer.AsSpan(Unsafe.SizeOf<IMSCSI_DEVICE_CONFIGURATION>()));
-            }
-
-            if (!string.IsNullOrWhiteSpace(WriteOverlayFilename))
-            {
-                MemoryMarshal.AsBytes(WriteOverlayFilename.AsSpan())
-                    .CopyTo(requestBuffer.AsSpan(Unsafe.SizeOf<IMSCSI_DEVICE_CONFIGURATION>() + deviceConfig.FileNameLength));
-            }
-
-            var responseLength = NativeFileIO.PhDiskMntCtl.SendSrbIoControl(SafeFileHandle,
-                                                                            NativeFileIO.PhDiskMntCtl.SMP_IMSCSI_CREATE_DEVICE,
-                                                                            0U,
-                                                                            requestBuffer,
-                                                                            out var returnCode);
-
-            if (returnCode != 0)
-            {
-                throw NativeFileIO.GetExceptionForNtStatus(returnCode);
-            }
-
-            deviceConfig = MemoryMarshal.Read<IMSCSI_DEVICE_CONFIGURATION>(requestBuffer.AsSpan(0, responseLength));
-
-            DeviceNumber = deviceConfig.DeviceNumber;
-            DiskSize = deviceConfig.DiskSize;
-            BytesPerSector = deviceConfig.BytesPerSector;
-            ImageOffset = deviceConfig.ImageOffset;
-            Flags = (DeviceFlags)deviceConfig.Flags;
-
-            while (!EnumerateDevices().Contains(DeviceNumber))
-            {
-                Trace.WriteLine($"Waiting for new device {DeviceNumber:X6} to be registered by driver...");
-                await Task.Delay(2500, cancellationToken).ConfigureAwait(false);
-            }
-
-            DiskDevice DiskDevice;
-
-            var waittime = TimeSpan.FromMilliseconds(500);
-
-            for (; ; )
-            {
-                await Task.Delay(waittime, cancellationToken).ConfigureAwait(false);
-
-                try
-                {
-                    DiskDevice = OpenDevice(DeviceNumber, FileAccess.Read);
-                }
-                catch (DriveNotFoundException ex)
-                {
-                    Trace.WriteLine($"Error opening device: {ex.JoinMessages()}");
-                    waittime += TimeSpan.FromMilliseconds(500);
-
-                    Trace.WriteLine("Not ready, rescanning SCSI adapter...");
-
-                    RescanBus();
-
-                    continue;
-                }
-
-                using (DiskDevice)
-                {
-                    if (DiskDevice.DiskSize.GetValueOrDefault() == 0)
-                    {
-                        // Wait at most 20 x 500 msec for device to get initialized by driver
-                        for (var i = 1; i <= 20; i++)
-                        {
-                            await Task.Delay(500 * i, cancellationToken).ConfigureAwait(false);
-
-                            if (DiskDevice.DiskSize.GetValueOrDefault(0) != 0)
-                            {
-                                break;
-                            }
-
-                            Trace.WriteLine("Updating disk properties...");
-                            DiskDevice.UpdateProperties();
-                        }
-                    }
-
-                    if (Flags.HasFlag(DeviceFlags.WriteOverlay) && !string.IsNullOrWhiteSpace(WriteOverlayFilename))
-                    {
-                        var status = DiskDevice.WriteOverlayStatus;
-
-                        if (status.HasValue)
-                        {
-                            Trace.WriteLine($"Write filter attached, {status.Value.UsedDiffSize} differencing bytes used.");
-
-                            break;
-                        }
-
-                        Trace.WriteLine("Write filter not registered. Registering and restarting device...");
-                    }
-                    else
-                    {
-                        break;
-                    }
-                }
-
-                try
-                {
-                    API.RegisterWriteFilter(DeviceInstance, DeviceNumber, API.RegisterWriteFilterOperation.Register);
-                }
-                catch (Exception ex)
-                {
-                    RemoveDevice(DeviceNumber);
-                    throw new Exception("Failed to register write filter driver", ex);
-                }
-            }
-        }
-        finally
-        {
-            if (write_filter_added is not null)
-            {
-                NativeFileIO.RemoveFilter(NativeConstants.DiskDriveGuid, "aimwrfltr");
-
-                Trace.WriteLine($"ScsiAdapter.CreateDevice: Thread {Environment.CurrentManagedThreadId} leaving global critical section");
-
-                write_filter_added.Dispose();
-            }
-        }
-
-        Trace.WriteLine("CreateDevice done.");
-
-        return DeviceNumber;
+            var number = DeviceNumber;
+            CreateDevice(DiskSize, BytesPerSector, ImageOffset, Flags, Filename, NativePath,
+                         WriteOverlayFilename, WriteOverlayNativePath, ref number, null, cancellationToken);
+            return number;
+        }, cancellationToken);
     }
 
     /// <summary>
-    /// Removes an existing virtual disk from adapter by first taking the disk offline so that any
-    /// mounted file systems are safely dismounted.
+    /// Locks and dismounts writable file systems, takes their volumes offline and removes the virtual disk.
+    /// A busy volume prevents safe removal. Close open files before retrying.
     /// </summary>
     /// <param name="DeviceNumber">Device number to remove. Note that AutoDeviceNumber constant passed
     /// in this parameter causes all present virtual disks to be removed from this adapter.</param>
-    public void RemoveDeviceSafe(uint DeviceNumber)
-    {
-        if (DeviceNumber == AutoDeviceNumber)
-        {
-            RemoveAllDevicesSafe();
+    /// <exception cref="DeviceRemovalPreparationException">A single disk could not be locked or its
+    /// drive name became unavailable during preparation. The caller retains responsibility for the disk.</exception>
+    /// <exception cref="OverlayPersistenceException">A required overlay save or removal could not be confirmed.</exception>
+    public void RemoveDeviceSafe(uint DeviceNumber) => RemoveDeviceSafe(DeviceNumber, default);
 
+    /// <summary>
+    /// Request safe removal with cooperative cancellation. An in-flight save or remove is synchronous.
+    /// Cancellation observed before submitting removal triggers rollback. Acceptance is final.
+    /// </summary>
+    /// <param name="deviceNumber">A single virtual disk or <see cref="AutoDeviceNumber"/> for all disks.</param>
+    /// <param name="cancellationToken">Requests cancellation between removal stages.</param>
+    /// <exception cref="OverlayPersistenceException">A required overlay save or removal could not be confirmed.</exception>
+    /// <exception cref="AggregateException">Multiple failures, rollback failures or failures during Remove All.</exception>
+    public void RemoveDeviceSafe(uint deviceNumber, CancellationToken cancellationToken)
+        => RemoveDeviceSafe(deviceNumber, cancellationToken, allowDiscoveryRetry: false);
+
+    /// <summary>
+    /// Requests safe removal and optionally reports a resumable discovery failure for a single disk.
+    /// No delay is performed. Keep the selection and backing service alive until removal completes.
+    /// </summary>
+    /// <param name="deviceNumber">A virtual disk number or <see cref="AutoDeviceNumber"/> for all disks.</param>
+    /// <param name="cancellationToken">Requests cancellation between removal stages.</param>
+    /// <param name="allowDiscoveryRetry">Allow a single disk to return a discovery target. Ignored for Remove All.</param>
+    /// <exception cref="DeviceRemovalDiscoveryException">
+    /// An extent read failed after a child open failure or an earlier extent read failure on the same volume.
+    /// The caller opted in to resuming discovery before preparation.
+    /// </exception>
+    /// <exception cref="DeviceRemovalPreparationException">Preparation stopped after establishing membership.</exception>
+    /// <exception cref="IOException">Identity, membership or safe removal could not be confirmed.</exception>
+    /// <exception cref="AggregateException">Multiple failures or a failure during Remove All.</exception>
+    public void RemoveDeviceSafe(uint deviceNumber, CancellationToken cancellationToken, bool allowDiscoveryRetry)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var removal = new Removal(this);
+        if (deviceNumber == AutoDeviceNumber)
+        {
+            removal.RemoveAllDevicesSafe(GetDeviceList(), cancellationToken);
             return;
         }
 
-        try
-        {
-            IEnumerable<string>? volumes = null;
-
-            using (var disk = OpenDevice(DeviceNumber, FileAccess.ReadWrite))
-            {
-                if (disk.IsDiskWritable)
-                {
-                    volumes = disk.EnumerateDiskVolumes();
-                }
-            }
-
-            if (volumes is not null)
-            {
-                foreach (var volname in volumes.Select(v => v.TrimEnd('\\')))
-                {
-                    Trace.WriteLine($"Dismounting volume: {volname}");
-
-                    using var vol = NativeFileIO.OpenFileHandle(volname, FileAccess.ReadWrite, FileShare.ReadWrite, FileMode.Open, FileOptions.None);
-                    if (NativeFileIO.IsDiskWritable(vol))
-                    {
-                        try
-                        {
-                            NativeFileIO.FlushBuffers(vol);
-                        }
-                        catch (Exception ex)
-                        {
-                            Trace.WriteLine($"Failed flushing buffers for volume {volname}: {ex.JoinMessages()}");
-                        }
-
-                        // NativeFileIO.Win32Try(NativeFileIO.DismountVolumeFilesystem(vol, Force:=False))
-
-                        NativeFileIO.SetVolumeOffline(vol, offline: true);
-                    }
-                }
-            }
-        }
-        catch (DriveNotFoundException)
-        {
-        }
-        catch (Win32Exception win32ex)
-        when (win32ex.NativeErrorCode == NativeConstants.ERROR_NO_SUCH_DEVICE)
-        {
-        }
-
-        RemoveDevice(DeviceNumber);
+        removal.RemoveDeviceSafe(deviceNumber, cancellationToken, allowDiscoveryRetry);
     }
 
     /// <summary>
-    /// Removes all virtual disks on current adapter by first taking the disks offline so that any
-    /// mounted file systems are safely dismounted.
+    /// Resumes safe removal with one fresh discovery scan. The caller controls timing and must
+    /// retain ownership of the original selection and its backing service throughout the wait.
     /// </summary>
+    /// <param name="target">The single-use target from <see cref="DeviceRemovalDiscoveryException.Target"/>.</param>
+    /// <param name="cancellationToken">Requests cancellation during discovery or between removal stages.</param>
+    /// <exception cref="ArgumentNullException">The target is null.</exception>
+    /// <exception cref="InvalidOperationException">The target belongs to another adapter or was already used.</exception>
+    /// <exception cref="IOException">Discovery, verification or removal failed.</exception>
+    /// <exception cref="DeviceRemovalPreparationException">Only the new preparation target can be used to retry.</exception>
+    public void ResumeDeviceRemoval(DeviceRemovalDiscoveryTarget target, CancellationToken cancellationToken = default)
+        => new Removal(this).ResumeDeviceRemoval(target, cancellationToken);
+
+    /// <summary>
+    /// Makes one fresh attempt on the original assignment, disk and volumes after a preparation failure.
+    /// The caller controls retry timing and must retain ownership of the selection and its backing service.
+    /// The existing adapter readiness checks still apply.
+    /// </summary>
+    /// <param name="target">The single-use target from <see cref="DeviceRemovalPreparationException.Target"/>.</param>
+    /// <param name="force">Only after explicit confirmation, skip safe volume preparation. Identity checks still apply.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="target"/> is null.</exception>
+    /// <exception cref="InvalidOperationException">The target belongs to another adapter or was already used.</exception>
+    /// <exception cref="IOException">Identity or volume membership could not be verified, or removal failed.</exception>
+    /// <exception cref="DeviceRemovalPreparationException">Preparation failed again. Only the new target can be used.</exception>
+    public void RetryDeviceRemoval(DeviceRemovalTarget target, bool force = false)
+        => new Removal(this).RetryDeviceRemoval(target, force);
+
+    /// <summary>
+    /// Makes one safe rollback attempt for an unpublished attachment after a failed or canceled mount.
+    /// The caller must retain exclusive ownership of the attachment and its backing service.
+    /// </summary>
+    /// <param name="target">The original target saved during <see cref="DeviceAttachment.OnAssigned"/>.</param>
+    /// <param name="discoveryError">The reason to wait when discovery is pending, otherwise null.</param>
+    /// <returns>The outcome for the original assignment. Only <see cref="DeviceRollbackResult.DiscoveryPending"/>
+    /// permits another call with this target. Apply a bounded delay outside the adapter gate before retrying.</returns>
+    /// <remarks>
+    /// Initial discovery does not sleep or prepare volumes while pending. Once discovery succeeds,
+    /// normal synchronous safe removal applies. Do not retry this operation after an exception.
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="target"/> is null.</exception>
+    /// <exception cref="InvalidOperationException">The target belongs to another adapter or is already in use or consumed.</exception>
+    /// <exception cref="IOException">Identity checks, preparation or removal failed.</exception>
+    public DeviceRollbackResult RollbackDevice(DeviceRollbackTarget target, out IOException? discoveryError)
+        => new Removal(this).RollbackDevice(target, out discoveryError);
+
+    internal void RemoveAssigned(AdapterAssignments.Assignment assignment, bool safe)
+        => new Removal(this).RemoveAssigned(assignment, safe);
+
+    /// <summary>
+    /// Negotiate a single low-level removal attempt for a quiescent disk. The caller must
+    /// already have dismounted and taken its volumes offline and must keep this adapter open.
+    /// Check SaveResult before choosing removal and dispose the attempt on every path.
+    /// </summary>
+    /// <param name="deviceNumber">One existing virtual device on this adapter.</param>
+    /// <exception cref="OverlayPersistenceException">Eligibility, negotiation or saving failed.</exception>
+    public OverlayRemovalOperation PrepareOverlayRemoval(uint deviceNumber)
+        => new Removal(this).PrepareOverlayRemoval(deviceNumber);
+
+    private sealed class Removal(ScsiAdapter adapter) : DeviceRemoval, IOverlayRemovalTransport
+    {
+        internal OverlayRemovalOperation PrepareOverlayRemoval(uint number)
+            => OverlayRemovalOperation.Prepare(this, Assignments, number);
+
+        protected override IOverlayRemovalTransport? OverlayTransport => adapter.RequireOverlayConfirmation ? this : null;
+
+        SafeFileHandle IOverlayRemovalTransport.Adapter => adapter.SafeFileHandle;
+
+        DeviceProperties? IOverlayRemovalTransport.Query(uint number) => Query(number);
+
+        void IOverlayRemovalTransport.RemoveLegacy(uint number) => Remove(number);
+
+        OverlayDisk IOverlayRemovalTransport.OpenDisk(uint number, FileAccess access)
+        {
+            var disk = OpenRemovalDisk(number, out var path, access);
+            try
+            {
+                return new(disk, disk.SafeFileHandle, Identify(disk, number, out _), path);
+            }
+            catch
+            {
+                disk.Dispose();
+                throw;
+            }
+        }
+
+        SafeFileHandle IOverlayRemovalTransport.OpenOwner(string path)
+            => NativeFileIO.OpenFileHandle(path, FileAccess.ReadWrite, FileShare.ReadWrite, FileMode.Open, Overlapped: false);
+
+        unsafe int IOverlayRemovalTransport.Control(SafeFileHandle handle, uint code, Span<byte> buffer, out uint bytes)
+        {
+            fixed (byte* pointer = buffer)
+            {
+                var size = (uint)buffer.Length;
+                var output = (nint)pointer;
+                var input = code == OverlayProtocol.Statistics ? 0 : output;
+                return NativeFileIO.DeviceIoControl(handle, code, input, input == 0 ? 0U : size, output, size, out bytes, 0)
+                    ? 0 : Marshal.GetLastWin32Error();
+            }
+        }
+
+        protected override DeviceProperties? Query(uint number) => adapter.QueryAssignment(number);
+
+        protected override void Remove(uint number) => adapter.RemoveDevice(number);
+
+        protected override AdapterAssignments Assignments => assignments.GetOrAdd(adapter.DeviceInstance, static _ => new());
+
+        private static RemovalDisk Identify(DiskDevice disk, uint number, out RemovalState writeState)
+        {
+            if (disk.ScsiAddress is not { } address || address.DWordDeviceNumber != number
+                || disk.StorageDeviceNumber is not { } storage || storage.DeviceType is not (DeviceType.Disk or DeviceType.CdRom))
+            {
+                throw new IOException($"Cannot verify the storage identity of device {number:X6}.");
+            }
+
+            writeState = storage.DeviceType == DeviceType.Disk
+                ? NativeFileIO.GetRemovalWriteState(disk.SafeFileHandle)
+                : RemovalState.ReadOnly;
+            return new(address, storage.DeviceNumber, storage.DeviceType, disk.StorageStandardProperties?.SerialNumber,
+                       writeState == RemovalState.Writable);
+        }
+
+        // Use the strict child lookup for both opens. The general OpenDevice path
+        // can turn a failed sibling query into "no drive found" for this disk.
+        private DiskDevice OpenRemovalDisk(uint number, out RemovalPath path, FileAccess access = 0)
+        {
+            path = ResolveDevicePath(number, NativeFileIO.EnumerateChildDevices(adapter.DeviceInstance, throwOnError: true),
+                                     NativeFileIO.QueryRemovalDevice);
+            var name = NativeFileIO.GetPhysicalDriveNameForNtDevice(path.NtPath);
+            return new($@"\\?\{name}", access);
+        }
+
+        protected override RemovalDisk Inspect(uint number, out RemovalPath path, out RemovalState writeState)
+        {
+            using var disk = OpenRemovalDisk(number, out path);
+            return Identify(disk, number, out writeState);
+        }
+
+        protected override IReadOnlyDictionary<string, DiskExtent[]> Snapshot(RemovalDisk disk, CancellationToken token)
+        {
+            var number = disk.Address.DWordDeviceNumber;
+            using var current = OpenRemovalDisk(number, out _);
+            if (Identify(current, number, out _) != disk)
+            {
+                throw new IOException($"Device {number:X6} changed before volume discovery.");
+            }
+
+            return current.GetDiskVolumeSnapshot(token);
+        }
+
+        protected override DiskExtent[] Extents(SafeFileHandle volume) => NativeFileIO.GetVerifiedVolumeExtents(volume);
+
+        protected override RemovalState State(SafeFileHandle volume, bool fileSystem)
+            => fileSystem ? NativeFileIO.GetRemovalFileSystemState(volume) : NativeFileIO.GetRemovalVolumeState(volume);
+
+        protected override void Lock(SafeFileHandle volume) => NativeFileIO.VolumeControls.Lock(volume);
+
+        protected override SafeFileHandle OpenVolume(string name, FileAccess access)
+            => NativeFileIO.OpenFileHandle(name, access, FileShare.ReadWrite, FileMode.Open, FileOptions.None);
+
+        protected override void Dismount(SafeFileHandle volume) => NativeFileIO.VolumeControls.Dismount(volume);
+
+        protected override void Flush(SafeFileHandle volume) => NativeFileIO.VolumeControls.Flush(volume);
+
+        protected override void SetOffline(SafeFileHandle volume, bool offline) => NativeFileIO.SetVolumeOffline(volume, offline);
+    }
+
+    /// <summary>
+    /// Attempts safe removal of every selected virtual disk independently.
+    /// </summary>
+    /// <exception cref="AggregateException">One or more disks could not be removed safely.</exception>
     public void RemoveAllDevicesSafe()
-        => Parallel.ForEach(GetDeviceList(), RemoveDeviceSafe);
+        => new Removal(this).RemoveAllDevicesSafe(GetDeviceList());
 
     /// <summary>
     /// Removes an existing virtual disk from adapter.

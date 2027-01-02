@@ -48,6 +48,12 @@ public class MultiPartFileStream(IEnumerable<string> Imagefiles, FileAccess Disk
             {
                 Trace.WriteLine($"Opening image {Imagefile}");
                 imagestreams.Add(new FileStream(Imagefile, FileMode.Open, DiskAccess, ShareMode));
+                if (imagestreams[imagestreams.Count - 1].Length == 0)
+                {
+                    // CombinedSeekStream skips empty members and would not own this handle.
+                    imagestreams[imagestreams.Count - 1].Dispose();
+                    imagestreams.RemoveAt(imagestreams.Count - 1);
+                }
             }
 
             if (imagestreams.Count == 0)

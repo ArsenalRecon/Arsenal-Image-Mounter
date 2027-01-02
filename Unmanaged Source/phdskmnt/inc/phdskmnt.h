@@ -185,6 +185,14 @@ extern "C" {
     extern
         BOOLEAN PortSupportsGetOriginalMdl;
 
+#if defined(USE_STORPORT) && defined(AIM_TEST_OVERLAY_BINDING) && (NTDDI_VERSION >= NTDDI_WIN8)
+#define IMSCSI_OVERLAY_REGISTRATION
+#include "overlaybinding.h"
+
+    void ImScsiStageBinding(pHW_LU_EXTENSION Lu);
+    void ImScsiPublishLun(pHW_LU_EXTENSION Lu);
+#endif
+
     typedef struct _MP_REG_INFO {
         UNICODE_STRING   VendorId;
         UNICODE_STRING   ProductId;
@@ -230,6 +238,10 @@ extern "C" {
         LIST_ENTRY                     List;              // Pointers to next and previous HW_HBA_EXT objects.
         LIST_ENTRY                     LUList;
         KSPIN_LOCK                     LUListLock;
+#ifdef IMSCSI_OVERLAY_REGISTRATION
+        EX_RUNDOWN_REF                 BindingRundown;
+        volatile LONG                  BindingClosed;
+#endif
 #ifdef USE_SCSIPORT
         LONG                           WorkItems;
 #endif
@@ -319,6 +331,19 @@ extern "C" {
         CHAR                  GuidString[39];
         UNICODE_STRING        WriteOverlayFileName;
         HANDLE                WriteOverlay;
+#ifdef IMSCSI_OVERLAY_REGISTRATION
+        struct
+        {
+            ULONGLONG LunId;
+            ULONGLONG AttachmentId;
+            ULONG Port;
+            PVOID ControllerIdentity;
+            WCHAR Parent[IMSCSI_BIND_PARENT_LENGTH];
+            PFILE_OBJECT File;
+            PKEVENT Revoked;
+            struct _MP_WorkRtnParms* Cleanup;
+        } Binding;
+#endif
     } HW_LU_EXTENSION, *pHW_LU_EXTENSION;
 
     typedef struct _HW_SRB_EXTENSION {

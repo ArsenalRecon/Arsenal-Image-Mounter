@@ -26,8 +26,13 @@ using Buffer = System.Buffer;
 
 namespace Arsenal.ImageMounter.Devio.Server.GenericProviders;
 
-public class DevioProviderWithFakeMBR : IDevioProvider
+public class DevioProviderWithFakeMBR : IDevioProvider, IProviderStorage
 {
+    ProviderStorage IProviderStorage.GetStorage()
+        => GetType() == typeof(DevioProviderWithFakeMBR) && !IsDisposed
+            ? ProviderStorage.FromProvider(BaseProvider)
+            : ProviderStorage.Unknown;
+
     /// <summary>
     /// Event when object is about to be disposed
     /// </summary>

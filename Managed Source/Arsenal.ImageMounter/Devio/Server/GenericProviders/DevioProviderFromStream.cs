@@ -12,6 +12,7 @@
 //  Questions, comments, or requests for clarification: http://ArsenalRecon.com/contact/
 // 
 
+using Arsenal.ImageMounter.Devio.Client;
 using Arsenal.ImageMounter.Extensions;
 using Arsenal.ImageMounter.IO.Streams;
 using DiscUtils.Streams.Compatibility;
@@ -35,8 +36,15 @@ namespace Arsenal.ImageMounter.Devio.Server.GenericProviders;
 /// Class that implements <see>IDevioProvider</see> interface with a System.IO.Stream
 /// object as storage backend.
 /// </summary>
-public class DevioProviderFromStream : IDevioProvider
+public class DevioProviderFromStream : IDevioProvider, IProviderStorage
 {
+    internal Func<ProviderStorage>? StorageQuery { get; init; }
+
+    ProviderStorage IProviderStorage.GetStorage()
+        => GetType() == typeof(DevioProviderFromStream) && Volatile.Read(ref disposedValue) == 0
+            ? StorageQuery?.Invoke() ?? ProviderStorage.FromStream(BaseStream)
+            : ProviderStorage.Unknown;
+
     /// <summary>
     /// Stream object used by this instance.
     /// </summary>
@@ -104,6 +112,15 @@ public class DevioProviderFromStream : IDevioProvider
         BaseStream = stream;
         OwnsBaseStream = ownsStream;
 
+        CustomSectorSize = stream switch
+        {
+            DevioDirectStream direct => direct.Provider.SectorSize,
+            // DiskStream sets its alignment from the device's logical sector size.
+            // Other streams can have unrelated alignment requirements.
+            DiskStream device => (uint)device.Alignment,
+            _ => 512U
+        };
+
 #if NET6_0_OR_GREATER
         if (stream is FileStream fileStream)
         {
@@ -134,9 +151,9 @@ public class DevioProviderFromStream : IDevioProvider
     public long Length => BaseStream.Length;
 
     /// <summary>
-    /// Default value is 512.
+    /// Defaults to the underlying provider or disk sector size when available, otherwise 512.
     /// </summary>
-    public uint CustomSectorSize { get; set; } = 512U;
+    public uint CustomSectorSize { get; set; }
 
     /// <summary>
     /// Returns value of <see cref="CustomSectorSize"/> property.

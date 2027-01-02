@@ -49,6 +49,10 @@
 /*                                                                                                */
 /**************************************************************************************************/
 
+#ifdef IMSCSI_OVERLAY_REGISTRATION
+#include "withdrawbinding.inl"
+#endif
+
 VOID
 ImScsiCleanupLU(
 __in pHW_LU_EXTENSION     pLUExt,
@@ -67,8 +71,18 @@ __inout __deref PKIRQL         LowestAssumedIrql
         pLUExt->DeviceNumber.Lun,
         pLUExt));
 
-    free_worker_params = (pMP_WorkRtnParms)ExAllocatePoolWithTag(
-        NonPagedPool, sizeof(MP_WorkRtnParms), MP_TAG_GENERAL);
+#ifdef IMSCSI_OVERLAY_REGISTRATION
+    PFILE_OBJECT binding_file = NULL;
+    PKEVENT revoked = NULL;
+    // Only the exiting worker uses this request. Leave the published
+    // pointer intact until withdrawal under LUListLock.
+    free_worker_params = pLUExt->Binding.Cleanup;
+    if (!free_worker_params)
+#endif
+    {
+        free_worker_params = (pMP_WorkRtnParms)ExAllocatePoolWithTag(
+            NonPagedPool, sizeof(MP_WorkRtnParms), MP_TAG_GENERAL);
+    }
 
     if (free_worker_params == NULL)
     {
@@ -83,6 +97,9 @@ __inout __deref PKIRQL         LowestAssumedIrql
     ImScsiAcquireLock(                   // Serialize the linked list of LUN extensions.              
         &pHBAExt->LUListLock, &LockHandle, *LowestAssumedIrql);
 
+#ifdef IMSCSI_OVERLAY_REGISTRATION
+    ImScsiWithdrawLunLocked(pLUExt, binding_file, revoked);
+#endif
     ppLUExt = (pHW_LU_EXTENSION*)StoragePortGetLogicalUnit(
         pHBAExt,
         pLUExt->DeviceNumber.PathId,
@@ -137,6 +154,13 @@ __inout __deref PKIRQL         LowestAssumedIrql
     }
 
     ImScsiReleaseLock(&LockHandle, LowestAssumedIrql);
+
+#ifdef IMSCSI_OVERLAY_REGISTRATION
+    if (binding_file)
+        ObDereferenceObject(binding_file);
+    if (revoked)
+        ObDereferenceObject(revoked);
+#endif
 
     /// Cleanup all file handles, object name buffers,
     /// proxy refs etc.
@@ -2377,6 +2401,9 @@ __in __deref PETHREAD ClientThread)
         RtlCopyUnicodeString(&pLUExt->WriteOverlayFileName, &overlay_file_name);
     }
 
+#ifdef IMSCSI_OVERLAY_REGISTRATION
+    ImScsiStageBinding(pLUExt);
+#endif
     KeSetEvent(&pLUExt->Initialized, (KPRIORITY)0, FALSE);
 
     KdPrint((__FUNCTION__ ": Creating worker thread for pLUExt=0x%p.\n",
@@ -2446,6 +2473,9 @@ __in __deref PETHREAD ClientThread)
     }
     else
     {
+#ifdef IMSCSI_OVERLAY_REGISTRATION
+        ImScsiPublishLun(pLUExt);
+#endif
         KdPrint((__FUNCTION__ ": Device created and ready.\n"));
     }
 

@@ -25,4 +25,5 @@ using System.Runtime.InteropServices;
 
 [assembly: InternalsVisibleTo("Arsenal.ImageMounter.Forms")]
 [assembly: InternalsVisibleTo("ArsenalImageMounterAnalyze")]
+[assembly: InternalsVisibleTo("TestProject")]
 

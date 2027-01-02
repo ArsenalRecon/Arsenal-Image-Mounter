@@ -138,6 +138,16 @@ public class DiskDevice : DeviceObject
     }
 
     /// <summary>
+    /// Queries current media on the existing Windows handle without using or updating
+    /// cached properties. The handle remains owned by this device. Open for read
+    /// access to request the disk length. Unsupported optional fields are null.
+    /// </summary>
+    /// <exception cref="IOException">Identification failed or the observations disagree.</exception>
+    /// <exception cref="Win32Exception">The storage stack reported an I/O failure.</exception>
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    public DiskMedia QueryMedia() => DiskMedia.Read(SafeFileHandle, DiskMedia.Control);
+
+    /// <summary>
     /// Retrieves SCSI address for this disk.
     /// </summary>
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
@@ -183,6 +193,13 @@ public class DiskDevice : DeviceObject
         return NativeFileIO.EnumerateDiskVolumes(disk_number.Value.DeviceNumber);
     }
 
+    /// <summary>Returns all matching volumes and their extents or throws on incomplete discovery.</summary>
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    public IReadOnlyDictionary<string, DiskExtent[]> GetDiskVolumeSnapshot(CancellationToken token)
+        => StorageDeviceNumber is { DeviceType: DeviceType.Disk } number
+        ? NativeFileIO.GetDiskVolumeSnapshot(number.DeviceNumber, token)
+        : throw new DriveNotFoundException();
+
     /// <summary>
     /// Opens SCSI adapter that created this virtual disk.
     /// </summary>
@@ -205,6 +222,22 @@ public class DiskDevice : DeviceObject
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public DiskExtent[] GetVolumeDiskExtents()
         => NativeFileIO.GetVolumeDiskExtents(SafeFileHandle);
+
+    /// <summary>Queries all disk extents of this open volume during volume discovery.</summary>
+    /// <returns>
+    /// All verified extents, including those on other disks, or <see langword="null"/> for a CD-ROM
+    /// or a confirmed floppy disk whose extent query returned ERROR_INVALID_FUNCTION.
+    /// </returns>
+    /// <remarks>
+    /// Uses the existing handle and leaves it open. For a volume already selected or locked,
+    /// use <see cref="NativeFileIO.GetVerifiedVolumeExtents"/> to require a complete extent list.
+    /// </remarks>
+    /// <exception cref="Win32Exception">The extent query failed for a volume that could not be excluded.</exception>
+    /// <exception cref="InvalidDataException">The extent response was empty or incomplete.</exception>
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    public DiskExtent[]? GetVolumeExtentsForDiscovery()
+        => NativeFileIO.GetSnapshotExtents(SafeFileHandle, StorageDeviceNumber?.DeviceType,
+                                           NativeFileIO.GetVerifiedVolumeExtents, NativeFileIO.IsFloppyDisk);
 
     /// <summary>
     /// Gets or sets disk signature stored in boot record.
@@ -541,6 +574,27 @@ public class DiskDevice : DeviceObject
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public ValueTask<int> WaitForNtfsRepair(NtfsWaitRepairType waitType, CancellationToken cancellationToken)
         => NativeFileIO.WaitForNtfsRepair(SafeFileHandle, waitType, cancellationToken);
+
+    /// <summary>
+    /// Waits on a separate overlapped handle to this volume. Keep the original
+    /// volume open until the wait completes. Returns the native Win32 status.
+    /// </summary>
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    public async ValueTask<int> WaitForNtfsRepairAsync(NtfsWaitRepairType waitType, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        using var handle = NativeFileIO.OpenFileHandle(DevicePath, FileAccess.ReadWrite, FileShare.ReadWrite,
+                                                        FileMode.Open, Overlapped: true);
+        if (!StringComparer.OrdinalIgnoreCase.Equals(VolumeObjectName(SafeFileHandle), VolumeObjectName(handle)))
+        {
+            throw new DriveNotFoundException("Volume changed while opening the repair handle.");
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var result = await NativeFileIO.WaitForNtfsRepair(handle, waitType, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        return result;
+    }
 
     /// <summary>
     /// Flush buffers for a disk or volume.

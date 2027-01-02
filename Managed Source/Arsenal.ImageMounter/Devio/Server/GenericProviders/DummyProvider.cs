@@ -28,7 +28,8 @@ public sealed class DummyProvider(long Length) : IDevioProvider
 
     public long Length { get; } = Length;
 
-    public uint SectorSize => 512U;
+    /// <summary>Logical sector size exposed to the driver, in bytes.</summary>
+    public uint SectorSize { get; internal init; } = 512U;
 
     public bool UseLazyWrites { get => throw new NotImplementedException(); set => throw new NotImplementedException(); }
 

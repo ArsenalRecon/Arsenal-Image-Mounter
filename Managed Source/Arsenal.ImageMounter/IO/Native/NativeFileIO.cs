@@ -669,7 +669,7 @@ public static partial class NativeFileIO
         [LibraryImport("ntdll")]
         internal static partial int NtDuplicateObject(SafeHandle SourceProcessHandle, nint SourceHandle, nint TargetProcessHandle, out SafeFileHandle TargetHandle, FileSystemRights DesiredAccess, uint HandleAttributes, uint Options);
 
-        [LibraryImport("kernel32", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+        [LibraryImport("kernel32", EntryPoint = "GetFinalPathNameByHandleW", SetLastError = true)]
         internal static partial int GetFinalPathNameByHandle(SafeFileHandle ObjectHandle, SafeBuffer filePath, int filePathSize, int flags);
 
         [LibraryImport("kernel32", SetLastError = true)]
@@ -2296,17 +2296,31 @@ Currently, the following application has files open on this volume:
     }
 
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
-    public static DeviceType? GetDeviceType(SafeFileHandle handle)
+    private static int QueryDeviceInformation(SafeFileHandle handle, out IoStatusBlock io, out FILE_FS_DEVICE_INFORMATION information)
     {
-        FILE_FS_DEVICE_INFORMATION device_information = default;
+        information = default;
+        return UnsafeNativeMethods.NtQueryVolumeInformationFile(handle, out io,
+            out Unsafe.As<FILE_FS_DEVICE_INFORMATION, byte>(ref information), Unsafe.SizeOf<FILE_FS_DEVICE_INFORMATION>(),
+            FsInformationClass.FileFsDeviceInformation);
+    }
 
-        var status = UnsafeNativeMethods.NtQueryVolumeInformationFile(handle,
-                                                                      out _,
-                                                                      out Unsafe.As<FILE_FS_DEVICE_INFORMATION, byte>(ref device_information),
-                                                                      Unsafe.SizeOf<FILE_FS_DEVICE_INFORMATION>(),
-                                                                      FsInformationClass.FileFsDeviceInformation);
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    public static DeviceType? GetDeviceType(SafeFileHandle handle)
+        => QueryDeviceInformation(handle, out _, out var information) >= 0 ? information.DeviceType : null;
 
-        return status >= 0 ? device_information.DeviceType : null;
+    /// <summary>Checks for a confirmed floppy device using the caller's open volume handle.</summary>
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    internal static bool IsFloppyDisk(SafeFileHandle volume)
+    {
+        var status = QueryDeviceInformation(volume, out var io, out var information);
+        return IsFloppyDisk(status, io.Information, information.DeviceType, information.Characteristics);
+    }
+
+    internal static bool IsFloppyDisk(int status, nint bytesReturned, DeviceType type, int characteristics)
+    {
+        const int fileFloppyDiskette = 0x04;
+        return status == 0 && bytesReturned == Unsafe.SizeOf<FILE_FS_DEVICE_INFORMATION>()
+            && type == DeviceType.Disk && (characteristics & fileFloppyDiskette) != 0;
     }
 
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
@@ -2893,7 +2907,8 @@ Currently, the following application has files open on this volume:
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public static async ValueTask<int> WaitForNtfsRepair(SafeFileHandle SafeFileHandle, NtfsWaitRepairType waitType, CancellationToken cancellationToken)
     {
-        var waitTypeValue = (ushort)waitType;
+        using var input = new HGlobalBuffer(sizeof(ushort));
+        input.Write(0, (ushort)waitType);
 
         using var ioEvent = new ManualResetEvent(initialState: false);
 
@@ -2906,31 +2921,61 @@ Currently, the following application has files open on this volume:
         var lpOverlapped = overlapped.DangerousGetHandle();
 
         var rc = UnsafeNativeMethods.DeviceIoControl(SafeFileHandle,
-                                                        NativeConstants.FSCTL_WAIT_FOR_REPAIR,
-                                                        in waitTypeValue,
-                                                        2U,
-                                                        0,
-                                                        0U,
-                                                        out _,
-                                                        lpOverlapped);
+                                                      NativeConstants.FSCTL_WAIT_FOR_REPAIR,
+                                                      input,
+                                                      sizeof(ushort),
+                                                      (nint)0,
+                                                      0U,
+                                                      out _,
+                                                      lpOverlapped);
+        var status = rc ? 0 : Marshal.GetLastWin32Error();
 
-        if (!rc && Marshal.GetLastWin32Error() == NativeConstants.ERROR_IO_PENDING)
+        return await CompleteRepairAsync(status, ioEvent,
+                                         () => UnsafeNativeMethods.CancelIoEx(SafeFileHandle, lpOverlapped),
+                                         () => UnsafeNativeMethods.GetOverlappedResult(SafeFileHandle, lpOverlapped, out _, bWait: true)
+                                             ? 0 : Marshal.GetLastWin32Error(),
+                                         cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async ValueTask<int> CompleteRepairAsync(int status, WaitHandle completion,
+                                                              Action cancel, Func<int> result,
+                                                              CancellationToken token)
+    {
+        if (status != NativeConstants.ERROR_IO_PENDING)
         {
-            cancellationToken.Register(() => UnsafeNativeMethods.CancelIoEx(SafeFileHandle, lpOverlapped));
-
-#pragma warning disable CA2016 // Forward the 'CancellationToken' parameter to methods
-            await ioEvent.WaitAsync().ConfigureAwait(false);
-#pragma warning restore CA2016 // Forward the 'CancellationToken' parameter to methods
-
-            rc = UnsafeNativeMethods.GetOverlappedResult(SafeFileHandle, lpOverlapped, out _, bWait: true);
+            return status;
         }
 
-        if (!rc)
+        // Cancellation requests completion. Only the native result ends ownership
+        // of the event, input buffer and OVERLAPPED storage.
+        try
         {
-            return Marshal.GetLastWin32Error();
+            using var registration = token.Register(cancel);
+            await completion.WaitAsync().ConfigureAwait(false);
+        }
+        catch
+        {
+            cancel();
+            result();
+            throw;
         }
 
-        return 0;
+        return result();
+    }
+
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    internal static string VolumeObjectName(SafeFileHandle handle)
+    {
+        using var buffer = new HGlobalBuffer(65536);
+        var status = UnsafeNativeMethods.NtQueryObject(handle, ObjectInformationClass.ObjectNameInformation,
+                                                        buffer, (int)buffer.ByteLength, out _);
+        if (status < 0)
+        {
+            throw GetExceptionForNtStatus(status);
+        }
+
+        var name = buffer.Read<UNICODE_STRING>(0);
+        return name.Length > 0 ? name.ToString() : throw new IOException("Could not identify the opened volume.");
     }
 
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
@@ -3015,6 +3060,102 @@ Currently, the following application has files open on this volume:
                                                0)
             ? FileSize
             : (GetPartitionInformationEx(SafeFileHandle)?.PartitionLength);
+
+    // A false IOCTL_DISK_IS_WRITABLE reply can also mean "not ready". The
+    // display-oriented IsDiskWritable API deliberately groups those cases.
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    internal static RemovalState GetRemovalWriteState(SafeFileHandle device)
+        => UnsafeNativeMethods.DeviceIoControl(device, NativeConstants.IOCTL_DISK_IS_WRITABLE, 0, 0U, 0, 0U, out _, 0)
+        ? RemovalState.Writable : RemovalWriteError(Marshal.GetLastWin32Error());
+
+    internal static RemovalState RemovalWriteError(int error)
+        => error switch
+        {
+            NativeConstants.ERROR_WRITE_PROTECT => RemovalState.ReadOnly,
+            NativeConstants.FVE_E_LOCKED_VOLUME => RemovalState.Locked,
+            _ => throw new Win32Exception(error)
+        };
+
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    internal static RemovalState GetRemovalVolumeState(SafeFileHandle volume)
+    {
+        const uint ioctlVolumeIsOffline = 0x560010;
+        if (UnsafeNativeMethods.DeviceIoControl(volume, ioctlVolumeIsOffline, 0, 0U, 0, 0U, out _, 0))
+        {
+            return RemovalState.Offline;
+        }
+
+        // Online volumes reject IS_OFFLINE. Require positive evidence that
+        // the volume accepts I/O before treating a negative reply as online.
+        var state = GetRemovalWriteState(volume);
+        if (state != RemovalState.Writable)
+        {
+            return state;
+        }
+
+        const uint ioctlVolumeIsIoCapable = 0x560014;
+        Win32Try(UnsafeNativeMethods.DeviceIoControl(volume, ioctlVolumeIsIoCapable, 0, 0U, 0, 0U, out _, 0));
+
+        // Use the storage handle opened for attributes only. A data open can
+        // mount an inactive file system just to find out whether it is mounted.
+        var status = QueryDeviceInformation(volume, out var io, out var information);
+        if (status < 0)
+        {
+            throw GetExceptionForNtStatus(status);
+        }
+
+        if (io.Information != Unsafe.SizeOf<FILE_FS_DEVICE_INFORMATION>() || information.DeviceType != DeviceType.Disk)
+        {
+            throw new InvalidDataException("Cannot determine the volume mount state.");
+        }
+
+        const int fileDeviceIsMounted = 0x20;
+        return (information.Characteristics & fileDeviceIsMounted) != 0 ? RemovalState.Writable : RemovalState.Unmounted;
+    }
+
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    internal static RemovalState GetRemovalFileSystemState(SafeFileHandle volume)
+    {
+        // FILE_FS_ATTRIBUTE_INFORMATION has three 32-bit fields followed by
+        // the counted file system name. A mounted RAW volume has no file system to flush.
+        Span<byte> buffer = stackalloc byte[524];
+        var status = UnsafeNativeMethods.NtQueryVolumeInformationFile(volume, out var io, out buffer[0], buffer.Length,
+            FsInformationClass.FileFsAttributeInformation);
+        const int statusUnrecognizedVolume = unchecked((int)0xc000014f);
+        if (status == statusUnrecognizedVolume)
+        {
+            return RemovalState.Raw;
+        }
+
+        if (status < 0)
+        {
+            throw GetExceptionForNtStatus(status);
+        }
+
+        if (io.Information < 12 || io.Information > buffer.Length)
+        {
+            throw new InvalidDataException("Incomplete file system attribute response.");
+        }
+
+        return ParseRemovalFileSystem(buffer[..(int)io.Information]);
+    }
+
+    internal static RemovalState ParseRemovalFileSystem(ReadOnlySpan<byte> buffer)
+    {
+        var length = buffer.Length < 12 ? 0 : MemoryMarshal.Read<int>(buffer[8..]);
+        if (length <= 0 || (length & 1) != 0 || length > buffer.Length - 12)
+        {
+            throw new InvalidDataException("Invalid file system name length.");
+        }
+
+        if (MemoryMarshal.Cast<byte, char>(buffer.Slice(12, length)).Equals("RAW".AsSpan(), StringComparison.OrdinalIgnoreCase))
+        {
+            return RemovalState.Raw;
+        }
+
+        const uint fileReadOnlyVolume = 0x80000;
+        return (MemoryMarshal.Read<uint>(buffer) & fileReadOnlyVolume) != 0 ? RemovalState.ReadOnly : RemovalState.Writable;
+    }
 
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public static bool IsDiskWritable(SafeFileHandle SafeFileHandle)
@@ -3192,38 +3333,7 @@ Currently, the following application has files open on this volume:
     /// successful lock (no other open handles) is required before attempting to dismount filesystem.</param>
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public static bool DismountVolumeFilesystem(SafeFileHandle Device, bool Force)
-    {
-        var lock_result = false;
-
-        for (var i = 0; i <= 10; i++)
-        {
-            if (i > 0)
-            {
-                Trace.WriteLine("Error locking volume, retrying...");
-            }
-
-            UnsafeNativeMethods.FlushFileBuffers(Device);
-
-            Thread.Sleep(300);
-
-            lock_result = UnsafeNativeMethods.DeviceIoControl(Device, NativeConstants.FSCTL_LOCK_VOLUME, 0, 0U, 0, 0U, out _, default);
-
-            if (lock_result || Marshal.GetLastWin32Error() != NativeConstants.ERROR_ACCESS_DENIED)
-            {
-                break;
-            }
-        }
-
-        return (lock_result || Force)
-            && UnsafeNativeMethods.DeviceIoControl(Device,
-                                                   NativeConstants.FSCTL_DISMOUNT_VOLUME,
-                                                   0,
-                                                   0U,
-                                                   0,
-                                                   0U,
-                                                   out _,
-                                                   default);
-    }
+        => VolumeControls.DismountWithRetry(Device, Force, Thread.Sleep);
 
     /// <summary>
     /// Locks and dismounts filesystem on a volume. Upon successful return, further access to the device
@@ -3236,45 +3346,13 @@ Currently, the following application has files open on this volume:
     /// successful lock (no other open handles) is required before attempting to dismount filesystem.</param>
     /// <param name="cancellationToken"></param>
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
-    public static async Task<bool> DismountVolumeFilesystemAsync(SafeFileHandle Device, bool Force, CancellationToken cancellationToken)
-    {
-        var lock_result = false;
+    public static Task<bool> DismountVolumeFilesystemAsync(SafeFileHandle Device, bool Force, CancellationToken cancellationToken)
+        => VolumeControls.DismountWithRetryAsync(Device, Force, cancellationToken, Task.Delay);
 
-        for (var i = 0; i <= 10; i++)
-        {
-            if (i > 0)
-            {
-                Trace.WriteLine("Error locking volume, retrying...");
-            }
-
-            UnsafeNativeMethods.FlushFileBuffers(Device);
-
-            await Task.Delay(300, cancellationToken).ConfigureAwait(false);
-
-            lock_result = UnsafeNativeMethods.DeviceIoControl(Device,
-                                                              NativeConstants.FSCTL_LOCK_VOLUME,
-                                                              0,
-                                                              0U,
-                                                              0,
-                                                              0U,
-                                                              out _,
-                                                              default);
-            if (lock_result || Marshal.GetLastWin32Error() != NativeConstants.ERROR_ACCESS_DENIED)
-            {
-                break;
-            }
-        }
-
-        return (lock_result || Force)
-            && UnsafeNativeMethods.DeviceIoControl(Device,
-                                                   NativeConstants.FSCTL_DISMOUNT_VOLUME,
-                                                   0,
-                                                   0U,
-                                                   0,
-                                                   0U,
-                                                   out _,
-                                                   default);
-    }
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    internal static VolumeControl VolumeControls { get; } = new(UnsafeNativeMethods.FlushFileBuffers,
+        static (volume, code) => UnsafeNativeMethods.DeviceIoControl(volume, code, 0, 0U, 0, 0U, out _, default),
+        Marshal.GetLastWin32Error);
 
     /// <summary>
     /// Retrieves disk geometry.
@@ -3331,23 +3409,27 @@ Currently, the following application has files open on this volume:
     {
         try
         {
-            using var hDevice = NtCreateFile(NtDevicePath,
-                                             0,
-                                             0,
-                                             FileShare.ReadWrite,
-                                             NtCreateDisposition.Open,
-                                             NtCreateOptions.NonDirectoryFile,
-                                             0,
-                                             null,
-                                             out var argWasCreated);
-
-            return GetScsiAddress(hDevice);
+            using var device = OpenScsiDevice(NtDevicePath);
+            return QueryScsiAddress(device, out _);
         }
         catch (Exception ex)
         {
             Trace.WriteLine($"Error getting SCSI address for device '{NtDevicePath}': {ex.JoinMessages()}");
             return default;
         }
+    }
+
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    private static SafeFileHandle OpenScsiDevice(string path)
+        => NtCreateFile(path, 0, 0, FileShare.ReadWrite, NtCreateDisposition.Open,
+                        NtCreateOptions.NonDirectoryFile, 0, null, out _);
+
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    private static SCSI_ADDRESS? QueryScsiAddress(SafeFileHandle device, out int error)
+    {
+        var address = GetScsiAddress(device);
+        error = address.HasValue ? 0 : Marshal.GetLastWin32Error();
+        return address;
     }
 
     /// <summary>
@@ -3862,63 +3944,69 @@ Currently, the following application has files open on this volume:
 
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public static DriveLayoutInformationType? GetDriveLayoutEx(SafeFileHandle disk)
-    {
-        var max_partitions = 4;
+        => TryGetDriveLayoutEx(disk, out var layout, out _) ? layout : null;
 
-        for (; ; )
+    /// <summary>Queries the partition layout, preserving the Win32 error on failure.</summary>
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    public static bool TryGetDriveLayoutEx(SafeFileHandle disk, [NotNullWhen(true)] out DriveLayoutInformationType? layout,
+                                           out int error)
+        => TryQueryLayout(buffer =>
         {
-            var buffer_size = Unsafe.SizeOf<DRIVE_LAYOUT_INFORMATION_EX>()
-                + Unsafe.SizeOf<DRIVE_LAYOUT_INFORMATION_GPT>()
-                + max_partitions * Unsafe.SizeOf<PARTITION_INFORMATION_EX>();
+            var success = UnsafeNativeMethods.DeviceIoControl(disk, NativeConstants.IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
+                                                             0, 0U, ref buffer[0], (uint)buffer.Length, out var bytes, 0);
+            return (success ? 0 : Marshal.GetLastWin32Error(), (int)bytes);
+        }, out layout, out error);
 
-            var buffer = ArrayPool<byte>.Shared.Rent(buffer_size);
-
+    internal static bool TryQueryLayout(Func<byte[], (int Error, int Bytes)> query,
+                                        [NotNullWhen(true)] out DriveLayoutInformationType? result, out int error)
+    {
+        const int invalidData = 13;
+        const int moreData = 234;
+        result = null;
+        var header = Unsafe.SizeOf<DRIVE_LAYOUT_INFORMATION_EX>();
+        var offset = header + Unsafe.SizeOf<DRIVE_LAYOUT_INFORMATION_GPT>();
+        var stride = Unsafe.SizeOf<PARTITION_INFORMATION_EX>();
+        var size = offset + 4 * stride;
+        while (true)
+        {
+            var buffer = ArrayPool<byte>.Shared.Rent(size);
             try
             {
-                if (!UnsafeNativeMethods.DeviceIoControl(disk,
-                                                         NativeConstants.IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
-                                                         0,
-                                                         0U,
-                                                         ref buffer[0],
-                                                         (uint)buffer.Length,
-                                                         out var arglpBytesReturned,
-                                                         0))
+                var response = query(buffer);
+                error = response.Error;
+                if (error is NativeConstants.ERROR_INSUFFICIENT_BUFFER or moreData)
                 {
-                    if (Marshal.GetLastWin32Error() == NativeConstants.ERROR_INSUFFICIENT_BUFFER)
-                    {
-                        max_partitions *= 2;
-                        continue;
-                    }
-
-                    return null;
-                }
-
-                ref readonly var layout = ref buffer.CastRef<DRIVE_LAYOUT_INFORMATION_EX>();
-
-                if (layout.PartitionCount > max_partitions)
-                {
-                    max_partitions *= 2;
+                    size = checked(buffer.Length * 2);
                     continue;
                 }
 
-                var partitions = MemoryMarshal
-                    .Cast<byte, PARTITION_INFORMATION_EX>(buffer.AsSpan(Unsafe.SizeOf<DRIVE_LAYOUT_INFORMATION_EX>() + Unsafe.SizeOf<DRIVE_LAYOUT_INFORMATION_GPT>()))
-[..layout.PartitionCount];
+                if (error != 0)
+                {
+                    return false;
+                }
 
-                if (layout.PartitionStyle == PARTITION_STYLE.MBR)
+                if (response.Bytes < offset || response.Bytes > buffer.Length)
                 {
-                    ref readonly var mbr = ref buffer.AsSpan(Unsafe.SizeOf<DRIVE_LAYOUT_INFORMATION_EX>()).CastRef<DRIVE_LAYOUT_INFORMATION_MBR>();
-                    return new DriveLayoutInformationMBR(layout, partitions, mbr);
+                    error = invalidData;
+                    return false;
                 }
-                else if (layout.PartitionStyle == PARTITION_STYLE.GPT)
+
+                ref readonly var layout = ref buffer.CastRef<DRIVE_LAYOUT_INFORMATION_EX>();
+                if ((uint)layout.PartitionCount > (uint)((response.Bytes - offset) / stride))
                 {
-                    ref readonly var gpt = ref buffer.AsSpan(Unsafe.SizeOf<DRIVE_LAYOUT_INFORMATION_EX>()).CastRef<DRIVE_LAYOUT_INFORMATION_GPT>();
-                    return new DriveLayoutInformationGPT(layout, partitions, gpt);
+                    error = invalidData;
+                    return false;
                 }
-                else
+
+                var partitions = MemoryMarshal.Cast<byte, PARTITION_INFORMATION_EX>(
+                    buffer.AsSpan(offset, layout.PartitionCount * stride));
+                result = layout.PartitionStyle switch
                 {
-                    return new DriveLayoutInformationType(layout, partitions);
-                }
+                    PARTITION_STYLE.MBR => new DriveLayoutInformationMBR(layout, partitions, buffer.AsSpan(header).CastRef<DRIVE_LAYOUT_INFORMATION_MBR>()),
+                    PARTITION_STYLE.GPT => new DriveLayoutInformationGPT(layout, partitions, buffer.AsSpan(header).CastRef<DRIVE_LAYOUT_INFORMATION_GPT>()),
+                    _ => new DriveLayoutInformationType(layout, partitions)
+                };
+                return true;
             }
             finally
             {
@@ -4664,6 +4752,120 @@ Currently, the following application has files open on this volume:
         }
     }
 
+    /// <summary>Returns a complete snapshot of matching volumes or throws if membership cannot be determined.</summary>
+    /// <remarks>Each value includes every extent, including those on other disks. No handles are retained.</remarks>
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    public static IReadOnlyDictionary<string, DiskExtent[]> GetDiskVolumeSnapshot(uint diskNumber, CancellationToken token)
+        => CollectDiskVolumes(diskNumber, VolumeEnumerator.Volumes, static name => new DiskDevice(name.TrimEnd('\\'), 0),
+                              static volume => volume.GetVolumeExtentsForDiscovery(), token);
+
+    internal static DiskExtent[]? GetSnapshotExtents(SafeFileHandle volume, DeviceType? type,
+        Func<SafeFileHandle, DiskExtent[]> readExtents, Func<SafeFileHandle, bool> isFloppy)
+    {
+        if (type == DeviceType.CdRom)
+        {
+            return null;
+        }
+
+        try
+        {
+            return readExtents(volume);
+        }
+        // A floppy can reject both storage number and extent queries. Require
+        // independent evidence on this handle before excluding it from discovery.
+        catch (Win32Exception ex) when (ex.NativeErrorCode == NativeConstants.ERROR_INVALID_FUNCTION && isFloppy(volume))
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Reads all reported volume extents, rejecting incomplete or empty device replies.</summary>
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    public static DiskExtent[] GetVerifiedVolumeExtents(SafeFileHandle volume)
+        => ParseVolumeExtents(DeviceIoControl(volume, NativeConstants.IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, default, 776));
+
+    internal static DiskExtent[] ParseVolumeExtents(ReadOnlySpan<byte> buffer)
+    {
+        if (buffer.Length <= 8 || (buffer.Length - 8) % 24 != 0
+            || BitConverter.ToUInt32(buffer[..4].ToArray(), 0) != (buffer.Length - 8) / 24)
+        {
+            throw new InvalidDataException("Incomplete volume extent response.");
+        }
+
+        return MemoryMarshal.Cast<byte, DiskExtent>(buffer[8..]).ToArray();
+    }
+
+    // A failed name may belong to a retiring sibling or to the selected disk.
+    // Earlier matches can disprove a later snapshot, never authorize removal.
+    internal enum VolumeDiscoveryOperation
+    {
+        Open,
+        ReadExtents
+    }
+
+    internal sealed class VolumeNotPresentException(string name, VolumeDiscoveryOperation operation,
+                                                    Win32Exception error, IReadOnlyDictionary<string, DiskExtent[]> observed)
+        : IOException($"Cannot determine disk membership for {name}.", error)
+    {
+        internal VolumeDiscoveryOperation Operation { get; } = operation;
+        internal Guid? VolumeId { get; } = ParseVolumeId(name);
+
+        private static Guid? ParseVolumeId(string name)
+        {
+            const string prefix = @"\\?\Volume";
+            var path = name.TrimEnd('\\');
+            return path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && path.Length == prefix.Length + 38
+                && Guid.TryParseExact(path.Substring(prefix.Length), "B", out var id) && id != Guid.Empty ? id : null;
+        }
+
+        internal bool RepeatsExtentFailure(IOException first)
+            => Operation == VolumeDiscoveryOperation.ReadExtents && VolumeId.HasValue
+                && first is VolumeNotPresentException { Operation: VolumeDiscoveryOperation.ReadExtents } previous
+                && previous.VolumeId == VolumeId;
+
+        internal IReadOnlyDictionary<string, DiskExtent[]> Observed { get; }
+            = observed.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray(), StringComparer.OrdinalIgnoreCase);
+    }
+
+    internal static IReadOnlyDictionary<string, DiskExtent[]> CollectDiskVolumes<TVolume>(uint diskNumber,
+        IEnumerable<string> names, Func<string, TVolume> open, Func<TVolume, DiskExtent[]?> query, CancellationToken token)
+        where TVolume : IDisposable
+    {
+        var result = new Dictionary<string, DiskExtent[]>(StringComparer.OrdinalIgnoreCase);
+        token.ThrowIfCancellationRequested();
+        foreach (var name in names.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            token.ThrowIfCancellationRequested();
+            VolumeDiscoveryOperation? operation = VolumeDiscoveryOperation.Open;
+            try
+            {
+                using var volume = open(name);
+                operation = VolumeDiscoveryOperation.ReadExtents;
+                var extents = query(volume);
+                operation = null;
+                if (extents is { Length: 0 })
+                {
+                    throw new InvalidDataException("No disk extents.");
+                }
+
+                if (extents is not null && Array.Exists(extents, extent => extent.DiskNumber == diskNumber))
+                {
+                    result.Add(name, extents);
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                token.ThrowIfCancellationRequested();
+                throw operation is { } failed && ex is Win32Exception { NativeErrorCode: NativeConstants.ERROR_NO_SUCH_DEVICE } missing
+                    ? new VolumeNotPresentException(name, failed, missing, result)
+                    : new IOException($"Cannot determine disk membership for {name}.", ex);
+            }
+        }
+
+        token.ThrowIfCancellationRequested();
+        return result;
+    }
+
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public static IEnumerable<string> EnumerateDiskVolumes(uint DiskNumber) =>
         VolumeEnumerator.Volumes
@@ -5077,6 +5279,10 @@ Currently, the following application has files open on this volume:
 
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public static IEnumerable<uint> EnumerateChildDevices(uint devInst)
+        => EnumerateChildDevices(devInst, throwOnError: false);
+
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    internal static IEnumerable<uint> EnumerateChildDevices(uint devInst, bool throwOnError)
     {
         var rc = UnsafeNativeMethods.CM_Get_Child(out var child, devInst, 0U);
 
@@ -5089,6 +5295,11 @@ Currently, the following application has files open on this volume:
             yield return child;
 
             rc = UnsafeNativeMethods.CM_Get_Sibling(out child, child, 0U);
+        }
+
+        if (throwOnError && rc != CR_NO_SUCH_DEVNODE)
+        {
+            throw new IOException($"Cannot enumerate children of device {devInst}. CONFIGRET=0x{rc:X}.");
         }
     }
 
@@ -5106,6 +5317,85 @@ Currently, the following application has files open on this volume:
 
     [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
     public static string? GetPhysicalDeviceObjectNtPath(uint devInst)
+        => GetPhysicalDeviceObjectNtPath(devInst, out _);
+
+    private const uint CR_NO_SUCH_DEVNODE = 0x0D;
+
+    // CONFIGRET and Win32 are different error domains. An open failure also
+    // must not be mistaken for an error returned by IOCTL_SCSI_GET_ADDRESS.
+    internal abstract class RemovalChildFailure(uint child, string message, Win32Exception? error)
+        : IOException(message, error)
+    {
+        internal uint Child => child;
+        internal abstract bool Disappeared { get; }
+    }
+
+    internal sealed class RemovalChildException : RemovalChildFailure
+    {
+        internal uint? PhysicalDeviceObjectStatus { get; }
+        internal int? ScsiAddressError { get; }
+
+        internal override bool Disappeared => PhysicalDeviceObjectStatus == CR_NO_SUCH_DEVNODE
+            || ScsiAddressError == NativeConstants.ERROR_DEV_NOT_EXIST;
+
+        internal RemovalChildException(uint child, uint status)
+            : base(child, $"Cannot resolve the physical device object for child {child}. CONFIGRET=0x{status:X}.", null)
+        {
+            PhysicalDeviceObjectStatus = status;
+        }
+
+        internal RemovalChildException(uint child, Win32Exception error)
+            : base(child, $"Cannot query the SCSI address of child {child}. Win32={error.NativeErrorCode}.", error)
+        {
+            ScsiAddressError = error.NativeErrorCode;
+        }
+    }
+
+    internal sealed class RemovalChildOpenException(uint child, Win32Exception error)
+        : RemovalChildFailure(child, $"Cannot open child {child} to query its SCSI address. Win32={error.NativeErrorCode}.", error)
+    {
+        internal int OpenError { get; } = error.NativeErrorCode;
+        internal override bool Disappeared => OpenError == NativeConstants.ERROR_DEV_NOT_EXIST;
+    }
+
+    internal delegate SCSI_ADDRESS? ReadScsiAddress(SafeFileHandle device, out int error);
+
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    internal static (string Path, SCSI_ADDRESS Address) QueryRemovalDevice(uint devInst)
+    {
+        var path = GetPhysicalDeviceObjectNtPath(devInst, out var status);
+        return QueryRemovalDevice(devInst, path, status, OpenScsiDevice, QueryScsiAddress);
+    }
+
+    internal static (string Path, SCSI_ADDRESS Address) QueryRemovalDevice(uint devInst, string? path, uint status,
+                                                                         Func<string, SafeFileHandle> open,
+                                                                         ReadScsiAddress readAddress)
+    {
+        if (status != 0 || path is null || string.IsNullOrWhiteSpace(path))
+        {
+            throw new RemovalChildException(devInst, status);
+        }
+
+        SafeFileHandle device;
+        try
+        {
+            device = open(path);
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode is NativeConstants.ERROR_NO_SUCH_DEVICE
+            or NativeConstants.ERROR_DEV_NOT_EXIST)
+        {
+            throw new RemovalChildOpenException(devInst, ex);
+        }
+
+        using (device)
+        {
+            var address = readAddress(device, out var error) ?? throw new RemovalChildException(devInst, new Win32Exception(error));
+            return (path, address);
+        }
+    }
+
+    [SupportedOSPlatform(NativeConstants.SUPPORTED_WINDOWS_PLATFORM)]
+    private static string? GetPhysicalDeviceObjectNtPath(uint devInst, out uint status)
     {
         var buffersize = 518;
         Span<byte> buffer = stackalloc byte[buffersize];
@@ -5117,6 +5407,7 @@ Currently, the following application has files open on this volume:
                                                                        buffersize,
                                                                        0);
 
+        status = rc;
         if (rc != 0)
         {
             Trace.WriteLine($"Error getting registry property for device {devInst}. Status=0x{rc:X}");
