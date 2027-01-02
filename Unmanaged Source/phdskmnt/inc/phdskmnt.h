@@ -170,6 +170,14 @@ extern "C" {
 #define SCSIOP_UNMAP 0x42
 #endif
 
+#ifndef SCSI_SENSE_ERRORCODE_FIXED_CURRENT
+#define SCSI_SENSE_ERRORCODE_FIXED_CURRENT 0x70
+#endif
+
+#ifndef SCSI_ADSENSE_INTERNAL_TARGET_FAILURE
+#define SCSI_ADSENSE_INTERNAL_TARGET_FAILURE 0x44
+#endif
+
 #ifndef _Dispatch_type_
 #define _Dispatch_type_(x)
 #endif
@@ -758,6 +766,8 @@ extern "C" {
             __in pHW_LU_EXTENSION     device_extension,       // LUN device-object extension from port driver.
             __in PSCSI_REQUEST_BLOCK  pSrb
             );
+
+    UCHAR ScsiGetUnmapDescriptorCount(PSCSI_REQUEST_BLOCK pSrb, PUSHORT count);
 
     VOID
         ScsiOpUnmap(
