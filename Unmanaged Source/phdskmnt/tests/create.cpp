@@ -299,6 +299,9 @@ static NTSTATUS Post(PIRP, pMP_WorkRtnParms item, PKIRQL)
 #define ImScsiUnmapOrZeroProxy Unexpected
 #define ScsiSetCheckCondition Unexpected
 #define ZwFsControlFile Unexpected
+#undef ZwWaitForSingleObject
+#define ZwWaitForSingleObject Unexpected
+#define ScsiGetUnmapDescriptorCount(srb, count) ((UCHAR)Unexpected(srb, count))
 #define ZwAllocateVirtualMemory Unexpected
 #define ZwFreeVirtualMemory Unexpected
 #define ZwQueryInformationFile Unexpected
