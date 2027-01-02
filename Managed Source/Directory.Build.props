@@ -42,7 +42,7 @@
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
 
-    <DiscUtilsVersion>1.0.93</DiscUtilsVersion>
+    <DiscUtilsVersion>1.0.94</DiscUtilsVersion>
 
   </PropertyGroup>
 
